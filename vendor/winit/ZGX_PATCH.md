@@ -445,7 +445,6 @@ on a menu at rest stayed in zgx's queue until something else woke the loop.
 read when winit has heard nothing else, whose `true` runs a turn. No check, no
 cost. `scripts/wayland_popups_smoke.py` clicks a menu at rest.
 
-
 ## macOS: a window asked for at a position is made there, on any screen
 
 `initWithContentRect:styleMask:backing:defer:` reads its rect relative to the
@@ -474,3 +473,16 @@ cancelled and sent again from the run loop once the handler has returned
 (`terminate_after`); a session's end (`Terminate::EndSession`), never
 cancelled, leaves `LoopExiting` out. zgx-desktop's `tests/quit.rs` quits real
 processes each way.
+
+## macOS: an input method's punctuation arrives as the input method wrote it
+
+macOS's Chinese input methods send their punctuation (，。、) straight through
+`insertText:`, with no composition to show. winit committed only what came
+with marked text, so that text was dropped, and the key event after it put the
+US layout's `,` in its place: a Chinese comma became an English one. Carbon
+says what kind of input source is in use (`TISPropertyInputSourceType`), and
+a keyboard layout (`TISTypeKeyboardLayout`) is the one whose own characters
+come with the key event: every other kind — an input mode, Pinyin's and a
+third-party IME's alike — is an input method's, and its commit is reported
+now while the key event after it is not (`insert_text` in
+`platform_impl/macos/view.rs`).
