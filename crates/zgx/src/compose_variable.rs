@@ -144,6 +144,42 @@ struct Anchor {
     within: f32,
     at_end: bool,
 }
+/// Heights of rows that left a measured list's data, oldest first and
+/// bounded: a row that comes back (a chat publishes its end without its
+/// last rows, then whole) keeps what it measured instead of taking an
+/// estimate that can be far off, until it is mounted and measured again.
+struct KeptHeights<K> {
+    heights: HashMap<K, f32, rustc_hash::FxBuildHasher>,
+    order: std::collections::VecDeque<K>,
+}
+impl<K> Default for KeptHeights<K> {
+    fn default() -> Self {
+        Self {
+            heights: HashMap::default(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+}
+impl<K: Eq + std::hash::Hash + Clone> KeptHeights<K> {
+    /// Enough for the rows a list republishes away and back, not every row
+    /// it has ever shown.
+    const CAPACITY: usize = 512;
+    fn take(&mut self, key: &K) -> Option<f32> {
+        let height = self.heights.remove(key)?;
+        self.order.retain(|kept| kept != key);
+        Some(height)
+    }
+    fn keep(&mut self, key: K, height: f32) {
+        if self.heights.insert(key.clone(), height).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > Self::CAPACITY {
+                if let Some(old) = self.order.pop_front() {
+                    self.heights.remove(&old);
+                }
+            }
+        }
+    }
+}
 
 /// Mount only visible variable-height keyed rows and an overscan margin.
 ///
@@ -261,6 +297,8 @@ fn rows_of<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
         let positions: Rc<RefCell<HashMap<K, usize>>> = Rc::default();
         // Keys still at the default height, awaiting their estimate.
         let pending: Rc<RefCell<Vec<K>>> = Rc::default();
+        // Heights of keys the rows no longer list (`KeptHeights`).
+        let kept: Rc<RefCell<KeptHeights<K>>> = Rc::default();
         let estimate = Rc::new(RefCell::new(estimate));
         // Estimate pending rows, newest first, while `slice` allows.
         let refine = {
@@ -329,11 +367,12 @@ fn rows_of<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
             }
         };
         {
-            let (heights, described, positions, pending) = (
+            let (heights, described, positions, pending, kept) = (
                 heights.clone(),
                 described.clone(),
                 positions.clone(),
                 pending.clone(),
+                kept.clone(),
             );
             let runtime = cx.runtime();
             let effect = cx.runtime().effect(move || {
@@ -353,15 +392,22 @@ fn rows_of<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                             .collect()
                     };
                     let mut added = Vec::new();
-                    let rows: Vec<f32> = current
-                        .iter()
-                        .map(|key| {
-                            known.get(key).copied().unwrap_or_else(|| {
-                                added.push(key.clone());
-                                default
+                    let rows: Vec<f32> = {
+                        let mut kept = kept.borrow_mut();
+                        current
+                            .iter()
+                            .map(|key| {
+                                known
+                                    .get(key)
+                                    .copied()
+                                    .or_else(|| kept.take(key))
+                                    .unwrap_or_else(|| {
+                                        added.push(key.clone());
+                                        default
+                                    })
                             })
-                        })
-                        .collect();
+                            .collect()
+                    };
                     heights.replace(rows).expect("finite heights");
                     if let Some(structure) = same {
                         heights.structure.set(structure);
@@ -370,6 +416,17 @@ fn rows_of<K: Eq + std::hash::Hash + Clone + 'static, W: WatchKind>(
                         let mut positions = positions.borrow_mut();
                         positions.clear();
                         positions.extend(current.iter().cloned().zip(0..));
+                    }
+                    // Rows this pass no longer lists keep their heights by
+                    // key, so one that comes back is not an estimate.
+                    {
+                        let mut kept = kept.borrow_mut();
+                        let positions = positions.borrow();
+                        for (key, height) in &known {
+                            if !positions.contains_key(*key) {
+                                kept.keep((*key).clone(), *height);
+                            }
+                        }
                     }
                     if !added.is_empty() {
                         pending.borrow_mut().extend(added);
