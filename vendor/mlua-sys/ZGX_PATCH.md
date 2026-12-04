@@ -19,3 +19,21 @@ process, unless the crate is built with debug assertions
 (`CARGO_CFG_DEBUG_ASSERTIONS`); a `LUAU_CXXFLAGS` the caller sets is kept beside
 it. It prints `ndebug` as `links` metadata, which zgx-script reads
 (`DEP_LUA_NDEBUG`) to warn of a release build that has the asserts anyway.
+
+## The crates.io name, for an app that also links crates.io `mlua`
+
+`zgx-mlua-sys` links `lua`, and so does crates.io `mlua-sys`: an app using this
+crate's Luau beside crates.io `mlua` (Nia's visuals do) cannot resolve, as one
+binary may link one `lua`. `vendor/mlua-sys-shim` carries the crates.io name
+`mlua-sys` and passes its features to `zgx-mlua-sys` (`pub use zgx_sys::*`); the
+app puts it over the crates.io crate in its own workspace, and both then run on
+the one Luau:
+
+```toml
+[patch.crates-io]
+mlua-sys = { git = "https://github.com/blankPen/zgx", rev = "<the rev its zgx crates are on>" }
+```
+
+It is not published (`publish = false`): crates.io's `mlua-sys` name is taken by
+the upstream crate, and only an app that builds from this repository (or the
+same rev) can use it.

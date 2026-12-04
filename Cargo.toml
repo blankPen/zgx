@@ -15,6 +15,7 @@ exclude = [
     "vendor/swash",
     "vendor/mlua",
     "vendor/mlua-sys",
+    "vendor/mlua-sys-shim",
     "vendor/taffy",
     "vendor/vte",
     "vendor/winit",

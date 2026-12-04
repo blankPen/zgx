@@ -1,0 +1,34 @@
+[package]
+name = "mlua-sys"
+version = "0.13.1"
+edition = "2024"
+license = "MIT"
+description = """
+The crates.io `mlua-sys` name over zgx's vendored Luau: an app that already
+links crates.io `mlua` takes zgx's Luau through this, so one `lua` is linked
+into its binary. Not published; the vendored crate is published as
+`zgx-mlua-sys`.
+"""
+publish = false
+
+[lib]
+name = "mlua_sys"
+path = "src/lib.rs"
+
+[dependencies]
+zgx-sys = { package = "zgx-mlua-sys", version = "0.13.1", path = "../mlua-sys", default-features = false }
+
+[features]
+lua55 = ["zgx-sys/lua55"]
+lua54 = ["zgx-sys/lua54"]
+lua53 = ["zgx-sys/lua53"]
+lua52 = ["zgx-sys/lua52"]
+lua51 = ["zgx-sys/lua51"]
+luajit = ["zgx-sys/luajit"]
+luajit52 = ["zgx-sys/luajit52"]
+luau = ["zgx-sys/luau"]
+luau-codegen = ["zgx-sys/luau-codegen"]
+luau-vector4 = ["zgx-sys/luau-vector4"]
+vendored = ["zgx-sys/vendored"]
+external = ["zgx-sys/external"]
+module = ["zgx-sys/module"]
