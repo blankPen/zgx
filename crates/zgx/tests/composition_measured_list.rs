@@ -744,6 +744,44 @@ fn end_anchored_lists_stay_at_the_end_through_measurement_and_growth() {
 }
 
 #[test]
+fn a_row_dropped_and_restored_keeps_its_measured_height() {
+    let mut ui = Ui::new(200., 300.);
+    // Estimates far above the real 20 px rows: a restored row taken for its
+    // estimate would be 70 points too tall.
+    let heights = VariableHeights::new(&ui.runtime, 0, 90.);
+    let keys = ui.signal((0..60_u32).collect::<Vec<_>>());
+    let offset = ui.signal(1e9_f32);
+    let rows = keys.clone();
+    ui.mount(
+        measured_rows(
+            offset.clone(),
+            heights.clone(),
+            1,
+            move || rows.get(),
+            |_, _| 90.,
+            |_, key, _| div().h(20.).id(format!("row-{key}")),
+        )
+        .size(200., 200.),
+    );
+    for _ in 0..4 {
+        ui.try_prepare_frame().unwrap();
+    }
+    assert_eq!(heights.row_height(59), Some(20.));
+    // Away from the end, above the last rows: they are not mounted again as
+    // the data comes back, so their heights are what the list kept.
+    offset.set(400.);
+    ui.try_prepare_frame().unwrap();
+    // The last two rows leave the data for a pass, then come back: what a
+    // chat transcript publishes when its end is rewritten.
+    keys.update(|keys| keys.truncate(58));
+    ui.try_prepare_frame().unwrap();
+    keys.update(|keys| keys.extend([58, 59]));
+    ui.try_prepare_frame().unwrap();
+    assert_eq!(heights.row_height(58), Some(20.), "kept its measurement");
+    assert_eq!(heights.row_height(59), Some(20.), "kept its measurement");
+}
+
+#[test]
 fn measured_rows_keep_heights_by_key_and_estimate_the_unmounted() {
     let mut ui = Ui::new(200., 300.);
     let heights = VariableHeights::new(&ui.runtime, 0, 50.);
