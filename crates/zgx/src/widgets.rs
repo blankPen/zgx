@@ -747,7 +747,7 @@ struct CodeAtoms {
     /// How its atoms show (`EditorHandle::set_atom_style`), and the atoms'
     /// and text's revisions the line cache's atom spans are of.
     atom_style: RefCell<Option<std::sync::Arc<crate::editor_atom_style::AtomStyle>>>,
-    atom_spans_of: Cell<Option<(u64, u64)>>,
+    atom_spans_of: Cell<Option<(u64, u64, u64, usize)>>,
     /// Its atoms' icons, shown: each node (Svg or Panel well wrapping Svg) and what it shows.
     atom_icons: RefCell<Vec<ShownAtomIcon>>,
     /// How its atoms go on the clipboard beyond the app and come back
@@ -1148,6 +1148,35 @@ fn tell_atoms(code: &CodeHint, editor: &Rc<RefCell<TextEditor>>) {
         }
     }
 }
+/// What shows: the committed text with the composition in it, and where the
+/// composition sits in it (its start and its length in bytes).
+fn composed_text(e: &TextEditor) -> (std::borrow::Cow<'_, str>, Option<(usize, usize)>) {
+    let committed = e.text();
+    match e.preedit() {
+        Some(preedit) => {
+            let at = e.selection().range().start;
+            let mut shown = committed.into_owned();
+            shown.replace_range(at..at, &preedit.text);
+            (std::borrow::Cow::Owned(shown), Some((at, preedit.text.len())))
+        }
+        None => (committed, None),
+    }
+}
+
+/// An atom's range as the text that shows has it: what the composition put
+/// in front of it moves it.
+fn shown_range(
+    preedit: Option<(usize, usize)>,
+    range: std::ops::Range<usize>,
+) -> std::ops::Range<usize> {
+    let Some((at, len)) = preedit else {
+        return range;
+    };
+    if range.start < at {
+        return range;
+    }
+    range.start + len..range.end + len
+}
 /// The line cache's atom spans (`AtomStyle`), made again when its atoms,
 /// its text or their style changed; none while no atom is styled.
 #[inline(never)]
@@ -1161,19 +1190,23 @@ fn follow_atom_styles(code: &CodeHint, hint: &EditorHint, e: &TextEditor) {
         }
         return;
     }
-    let key = (e.atoms_revision(), e.revision());
+    // The spans are over the text that shows: over the committed one they
+    // are not on its characters' boundaries while a composition is in it,
+    // and the layout that reads them breaks.
+    let (text, preedit) = composed_text(e);
+    let (at, len) = preedit.map_or((0u64, 0usize), |(at, len)| (at as u64, len));
+    let key = (e.atoms_revision(), e.revision(), at, len);
     if code.atom_spans_of.get() == Some(key) {
         return;
     }
     code.atom_spans_of.set(Some(key));
     let base = style.as_deref().cloned().unwrap_or_default();
-    let text = e.text();
     let mut spans = Vec::new();
     let lines = hint.line_cache();
     let mut name = |look| lines.look(look);
     for atom in atoms {
         base.under(atom.style.as_deref())
-            .spans(&text, atom.range.clone(), &mut spans, &mut name);
+            .spans(&text, shown_range(preedit, atom.range.clone()), &mut spans, &mut name);
     }
     spans.sort_by_key(|(range, _)| range.start);
     hint.line_cache()
@@ -8578,6 +8611,7 @@ impl Ui {
                     if atoms.atom_spans_of.get().is_some() {
                         let base = atoms.atom_style.borrow().clone();
                         let text = e.text();
+                        let (_, preedit) = composed_text(&e);
                         for atom in e.atoms() {
                             let icon = atom
                                 .style
@@ -8587,16 +8621,17 @@ impl Ui {
                             let Some(icon) = icon else {
                                 continue;
                             };
+                            let shown = shown_range(preedit, atom.range.clone());
                             let Some(first) = text
                                 .get(atom.range.clone())
                                 .and_then(|label| label.chars().next())
-                                .map(|c| atom.range.start + c.len_utf8())
+                                .map(|c| shown.start + c.len_utf8())
                             else {
                                 continue;
                             };
                             let Some(r) = layout
                                 .selection_within(
-                                    atom.range.start..first,
+                                    shown.start..first,
                                     scroll.1 - inner_height,
                                     scroll.1 + 2. * inner_height,
                                 )
