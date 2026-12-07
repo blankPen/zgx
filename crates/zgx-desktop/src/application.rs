@@ -2124,8 +2124,9 @@ struct Host {
     /// When to try making a renderer again after the GPU device was lost
     /// (`recover_renderer`), while none could be made.
     renderer_retry: Option<std::time::Instant>,
-    /// The banner saying something failed (`show_error`), once one has.
-    error_banner: Option<(Signal<String>, zgx::compose::ViewHandle)>,
+    /// The banner saying something failed (`show_error`), once one has: the
+    /// words it says, whether its Copy button says it copied, and the view.
+    error_banner: Option<(Signal<String>, Signal<bool>, zgx::compose::ViewHandle)>,
     /// The window's frame's and the popup host's last contained panics,
     /// and the damaged frames tried (`contain::run`).
     render_fault: Option<crate::contain::Fault>,
@@ -4537,48 +4538,123 @@ impl Host {
     }
     /// Say in the window that something failed (a contained panic): a
     /// banner over its content, read out by assistive technology, which a
-    /// click dismisses; a later failure replaces its text.
+    /// click dismisses; a later failure replaces its text. Its Copy button
+    /// takes those words to the clipboard (a report of it to paste), and
+    /// says it copied until the next failure.
     fn show_error(&mut self, message: &str) {
         let text = format!("Something went wrong: {message}");
-        if let Some((shown, _)) = &self.error_banner {
+        if let Some((shown, copied, _)) = &self.error_banner {
             shown.set(text);
+            copied.set(false);
         } else {
             let shown = self.context.ui.signal(text);
-            let (read, hide, hidden) = (shown.clone(), shown.clone(), shown.clone());
-            use zgx::{
-                compose::div,
-                style::{Styled, Styles},
-            };
-            let view = self.context.ui.mount(
-                div()
-                    .absolute()
-                    .top(8.)
-                    .left(8.)
-                    .right(8.)
-                    .p(10.)
-                    .rounded(8.)
-                    .bg(zgx::style::rgb(0x6b2222))
-                    .text_color(zgx::style::rgb(0xffffff))
-                    .text_size(13.)
-                    .live(zgx::semantics::Live::Assertive)
-                    .reactive_style(move || {
-                        if hidden.get().is_empty() {
-                            Styles::new().hidden()
-                        } else {
-                            Styles::new()
-                        }
-                    })
-                    .on_click(move || {
-                        hide.set(String::new());
-                    })
-                    .child(zgx::compose::text_signal(move || read.get())),
-            );
-            self.error_banner = Some((shown, view));
+            let copied = self.context.ui.signal(false);
+            let clipboard = self.clipboard.clone();
+            let view = self.context.ui.mount(Self::error_banner(
+                shown.clone(),
+                copied.clone(),
+                move |text| {
+                    if let Some(clipboard) = clipboard.borrow_mut().as_mut() {
+                        let _ = clipboard.set_text(text);
+                    }
+                },
+            ));
+            self.error_banner = Some((shown, copied, view));
         }
         if let Some(window) = &self.window {
             window.request_redraw();
         }
     }
+    /// The banner `show_error` shows, made once and kept: `read`'s words,
+    /// which a press on it empties (that puts it away), and a Copy button
+    /// (`error-banner-copy`) that hands them to `copy` and sets `copied`,
+    /// which says so on it until a later failure sets it back.
+    fn error_banner(
+        read: Signal<String>,
+        copied: Signal<bool>,
+        copy: impl Fn(String) + 'static,
+    ) -> zgx::compose::View {
+        use zgx::{
+            compose::{button, div, row},
+            style::{Styled, Styles},
+        };
+        let (words, said, hidden, hide) = (read.clone(), read.clone(), read.clone(), read);
+        div()
+            .id("error-banner")
+            .absolute()
+            .top(8.)
+            .left(8.)
+            .right(8.)
+            .p(10.)
+            .rounded(8.)
+            .bg(zgx::style::rgb(0x6b2222))
+            .text_color(zgx::style::rgb(0xffffff))
+            .text_size(13.)
+            .live(zgx::semantics::Live::Assertive)
+            .reactive_style(move || {
+                if hidden.get().is_empty() {
+                    Styles::new().hidden()
+                } else {
+                    Styles::new()
+                }
+            })
+            .on_click(move || {
+                hide.set(String::new());
+            })
+            .child(
+                // The words, then Copy at their end (a long message wraps
+                // before it, which keeps the button in reach).
+                row()
+                    .w_full()
+                    .gap(8.)
+                    .items_center()
+                    .child(
+                        zgx::compose::text_signal(move || said.get())
+                            .grow()
+                            .min_w(0.)
+                            .flex_shrink(1.)
+                            .text_wrap(true),
+                    )
+                    .child(
+                        button()
+                            .id("error-banner-copy")
+                            // (A press on the banner puts it away: the
+                            // button's is its own.)
+                            .on_event(|cx| {
+                                if matches!(cx.event, InputEvent::Activate) {
+                                    cx.stop_propagation();
+                                }
+                            })
+                            .on_click({
+                                let says = copied.clone();
+                                move || {
+                                    copy(words.get());
+                                    says.set(true);
+                                }
+                            })
+                            .flex_shrink(0.)
+                            .h(22.)
+                            .px(8.)
+                            .rounded(4.)
+                            .items_center()
+                            .justify_center()
+                            .bg(zgx::style::rgba(0xffffff1a))
+                            .hover(|s| s.bg(zgx::style::rgba(0xffffff33)))
+                            .text_color(zgx::style::rgb(0xffffff))
+                            .child({
+                                let says = copied.clone();
+                                zgx::compose::text_signal(move || {
+                                    if says.get() {
+                                        "Copied".to_string()
+                                    } else {
+                                        "Copy".to_string()
+                                    }
+                                })
+                            }),
+                    ),
+            )
+    }
+
     /// The screens its popups show on in windows of their own
     /// (`popup_window::popup_screens`), none while it draws on the raster:
     /// popup windows are drawn by GPU renderers, so its popups draw in it.
@@ -12661,5 +12737,39 @@ mod tests {
     fn window_handles_can_close_from_worker_threads() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<WindowHandle>();
+    }
+
+    /// The error banner's Copy takes its words where it says and leaves the
+    /// banner up, while a press on the banner itself still puts it away.
+    #[test]
+    fn the_error_banners_copy_takes_its_words_and_leaves_the_banner() {
+        use std::{cell::RefCell, rc::Rc};
+        use zgx::{compose::prelude::*, input::InputEvent, widgets::Ui};
+        let mut ui = Ui::new(400., 60.);
+        let words = String::from("Something went wrong: a row broke");
+        let read = ui.signal(words.clone());
+        let copied = ui.signal(false);
+        let taken = Rc::new(RefCell::new(None));
+        let sink = taken.clone();
+        let view = column()
+            .size(400., 60.)
+            .child(crate::application::Host::error_banner(
+                read.clone(),
+                copied.clone(),
+                move |text| *sink.borrow_mut() = Some(text),
+            ));
+        let handle = ui.mount(view);
+        let copy = handle
+            .find("error-banner-copy")
+            .expect("the banner has a Copy button");
+        ui.input.dispatch_to(&ui.scene, copy, InputEvent::Activate);
+        assert_eq!(taken.borrow().as_deref(), Some(words.as_str()));
+        assert!(copied.get(), "the button says it copied");
+        assert!(!read.get().is_empty(), "a press on Copy leaves the banner");
+        // The banner's own press still puts it away.
+        let banner = handle.find("error-banner").expect("the banner is named");
+        ui.input
+            .dispatch_to(&ui.scene, banner, InputEvent::Activate);
+        assert!(read.get().is_empty(), "a press on the banner puts it away");
     }
 }
