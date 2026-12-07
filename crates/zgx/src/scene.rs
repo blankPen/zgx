@@ -8049,7 +8049,15 @@ impl Scene {
                 byte_offset: start,
                 affinity: TextAffinity::After,
             });
-            let range = first.byte_offset.max(start)..last.byte_offset.max(start);
+            // A layout that can't answer `line_carets` (a fallback around a
+            // clamped rich text) still reports its buffer's lines, which end
+            // in an appended ellipsis the text lacks: keep the slice inside
+            // the text, on its char boundaries.
+            let mut end = last.byte_offset.max(start).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let range = first.byte_offset.max(start).min(end)..end;
             // Every character's place in one pass over the line, not a caret
             // each from the text's start (quadratic in its length).
             let starts: Vec<usize> = text[range.clone()]

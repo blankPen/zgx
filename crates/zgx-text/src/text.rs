@@ -543,8 +543,8 @@ impl ShapedText {
                 return Some(Rect::new(0., run.line_top, 1., run.line_height));
             }
             for glyph in run.glyphs {
-                let start = offset + glyph.start;
-                let end = offset + glyph.end;
+                let start = self.bound(offset + glyph.start);
+                let end = self.bound(offset + glyph.end).max(start);
                 if cursor.byte_index < start || cursor.byte_index > end {
                     continue;
                 }
@@ -615,6 +615,23 @@ impl ShapedText {
     /// Its line pitch.
     pub fn line_height(&self) -> f32 {
         self.line_height
+    }
+
+    /// `at`, kept inside `self.text` and on a char boundary.
+    ///
+    /// A clamped rich text's buffer is built from `text[..cut] + '…'`
+    /// (`rich_buffer`'s `truncated`) while `with_runs` keeps the original
+    /// text, so the last glyphs' byte ranges can point up to the ellipsis'
+    /// width past the text (2026-12-07: `line_carets` sliced `0..37` out of
+    /// a 36-byte string and panicked in Nia). Every slice by a glyph's
+    /// range goes through here; a range already inside the text is
+    /// unchanged.
+    fn bound(&self, at: usize) -> usize {
+        let mut at = at.min(self.text.len());
+        while !self.text.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
     }
 }
 
@@ -800,7 +817,10 @@ impl zgx::text_layout::TextLayout for ShapedText {
             let mut clusters: Vec<(usize, usize, f32, f32, bool)> = run
                 .glyphs
                 .iter()
-                .map(|g| (offset + g.start, offset + g.end, g.x, g.w, g.level.is_rtl()))
+                .map(|g| {
+                    let start = self.bound(offset + g.start);
+                    (start, self.bound(offset + g.end).max(start), g.x, g.w, g.level.is_rtl())
+                })
                 .collect();
             #[cfg(test)]
             GLYPH_STEPS.with(|steps| steps.set(steps.get() + clusters.len()));
@@ -863,13 +883,9 @@ impl zgx::text_layout::TextLayout for ShapedText {
         for run in self.buffer.layout_runs() {
             let offset = self.line_offsets[run.line_i];
             for glyph in run.glyphs {
-                clusters.push((
-                    offset + glyph.start,
-                    offset + glyph.end,
-                    glyph.x,
-                    glyph.w,
-                    glyph.level.is_rtl(),
-                ));
+                let start = self.bound(offset + glyph.start);
+                let end = self.bound(offset + glyph.end).max(start);
+                clusters.push((start, end, glyph.x, glyph.w, glyph.level.is_rtl()));
             }
         }
         #[cfg(test)]
@@ -1644,6 +1660,51 @@ mod visual_line_tests {
                 assert!(content.is_char_boundary(end.byte_offset));
             }
         }
+    }
+
+    /// A clamped rich text's buffer is `text[..cut] + '…'` while the layout
+    /// keeps the original text, so a glyph on the appended ellipsis points
+    /// up to its width past the end. Slicing by those ranges must stay
+    /// inside the text (2026-12-07: `line_carets` sliced `0..37` of a
+    /// 36-byte string and panicked in Nia's comment launcher).
+    #[test]
+    fn a_clamped_rich_texts_ellipsis_never_slices_past_the_text() {
+        use cosmic_text::Affinity;
+        use zgx::rich_text::{RichText, TextRun};
+        use zgx::text_layout::{TextOptions, TextOverflow};
+        let mut fonts = FontSystem::new();
+        // 36 bytes: 11 CJK characters (33) + "a" (34), then "\nb".
+        let text = format!("{}a\nb", "中".repeat(11));
+        assert_eq!(text.len(), 36);
+        let rich = RichText::new(
+            text.as_str(),
+            vec![TextRun {
+                range: 0..text.len(),
+                font_size: 16.,
+                ..Default::default()
+            }],
+        )
+        .unwrap()
+        .with_options(TextOptions {
+            overflow: TextOverflow::Ellipsis,
+            line_clamp: std::num::NonZeroU32::new(1),
+        });
+        let shaped = ShapedText::with_runs(&mut fonts, &rich, Some(1000.));
+        let lines = shaped.line_carets(&text).expect("one pass");
+        assert!(
+            lines.iter().all(|line| line.range.end <= text.len()),
+            "a line range runs past the text: {:?}",
+            lines.iter().map(|line| &line.range).collect::<Vec<_>>()
+        );
+        // The sibling slices by a glyph's range hold too.
+        for at in [0, text.len()] {
+            let cursor = TextCursor {
+                byte_index: at,
+                affinity: Affinity::After,
+            };
+            assert!(shaped.caret(cursor).is_some(), "caret at {at} is missing");
+        }
+        assert_eq!(shaped.carets_x(&[0, text.len()]).len(), 2);
     }
 }
 
