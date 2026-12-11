@@ -2368,17 +2368,17 @@ export type Styles = {
 	border_color: Color?,
 	border_over: boolean?,
 	border_dash: Pair?,
-	-- "dotted": round dots as wide as the border, evenly round the box
-	-- (CSS's `border-style`); dashes are `border_dash`.
-	border_style: ("solid" | "dotted")?,
+	-- "dotted" and "dashed": CSS's `border-style`, its dots and dashes
+	-- laid out as Chrome lays them; dashes of a length are `border_dash`.
+	border_style: ("solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset")?,
 	-- An outline around the box (CSS's): its width, colour, and how far
 	-- outside it starts (negative: over the box's edge, an inset ring).
 	outline: Num?,
 	outline_color: Color?,
 	outline_offset: Num?,
-	-- How the outline is drawn (CSS's `outline-style`): dotted, or dashed
-	-- `{ length, gap }` (`outline_dash`).
-	outline_style: ("solid" | "dotted")?,
+	-- How the outline is drawn (CSS's `outline-style`): dotted or dashed,
+	-- or dashes `{ length, gap }` (`outline_dash`).
+	outline_style: ("solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset")?,
 	outline_dash: Pair?,
 	shadow: Shadow?,
 	-- Under a text's glyphs, as CSS `text-shadow`: `{ x, y, blur, color }`, or
@@ -2396,6 +2396,13 @@ export type Styles = {
 	hue_rotate: number?,
 	sepia: number?,
 	invert: number?,
+	-- CSS's `filter`, its functions in order: "sepia(1) hue-rotate(90deg)",
+	-- "drop-shadow(0 4px 8px #0006) brightness(1.1)".
+	filter: string?,
+	-- CSS's `clip-path`: "circle(40% at 50% 50%)", "inset(8px round 12px)",
+	-- "polygon(50% 0, 100% 100%, 0 100%)", "path('M0 0 L40 0 L20 30 Z')",
+	-- each in "border-box" (its default), "padding-box" or "content-box".
+	clip_path: string?,
 	-- Mixes the node with what lies beneath it (CSS `mix-blend-mode`).
 	blend: BlendMode?,
 	blur: number?,
@@ -2593,11 +2600,11 @@ export type StyleProps = {
 	border_over: Reactive<boolean>?,
 	-- A function may return nil: a solid border.
 	border_dash: Reactive<Pair?>?,
-	border_style: ("solid" | "dotted")?,
+	border_style: ("solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset")?,
 	outline: Reactive<Num>?,
 	outline_color: Reactive<Color>?,
 	outline_offset: Reactive<Num>?,
-	outline_style: ("solid" | "dotted")?,
+	outline_style: ("solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset")?,
 	outline_dash: Reactive<Pair?>?,
 	shadow: Reactive<Shadow>?,
 	text_shadow: Reactive<Shadow>?,
@@ -2610,6 +2617,8 @@ export type StyleProps = {
 	hue_rotate: Reactive<number>?,
 	sepia: Reactive<number>?,
 	invert: Reactive<number>?,
+	filter: Reactive<string>?,
+	clip_path: Reactive<string>?,
 	blend: Reactive<BlendMode>?,
 	blur: Reactive<number>?,
 	backdrop_blur: Reactive<Num>?,
@@ -3109,6 +3118,8 @@ export type Props = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -3535,11 +3546,11 @@ export type Props_border_sides = Reactive<Sides>?
 export type Props_border_color = Reactive<Color>?
 export type Props_border_over = Reactive<boolean>?
 export type Props_border_dash = Reactive<Pair?>?
-export type Props_border_style = ("solid" | "dotted")?
+export type Props_border_style = ("solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset")?
 export type Props_outline = Reactive<Num>?
 export type Props_outline_color = Reactive<Color>?
 export type Props_outline_offset = Reactive<Num>?
-export type Props_outline_style = ("solid" | "dotted")?
+export type Props_outline_style = ("solid" | "dotted" | "dashed" | "double" | "groove" | "ridge" | "inset" | "outset")?
 export type Props_outline_dash = Reactive<Pair?>?
 export type Props_shadow = Reactive<Shadow>?
 export type Props_text_shadow = Reactive<Shadow>?
@@ -3552,6 +3563,8 @@ export type Props_saturate = Reactive<number>?
 export type Props_hue_rotate = Reactive<number>?
 export type Props_sepia = Reactive<number>?
 export type Props_invert = Reactive<number>?
+export type Props_filter = Reactive<string>?
+export type Props_clip_path = Reactive<string>?
 export type Props_blend = Reactive<BlendMode>?
 export type Props_blur = Reactive<number>?
 export type Props_backdrop_blur = Reactive<Num>?
@@ -3823,6 +3836,8 @@ export type ContainerProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -4297,6 +4312,8 @@ export type GlassProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -4778,6 +4795,8 @@ export type ScrollProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -5277,6 +5296,8 @@ export type TextProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -5735,6 +5756,8 @@ export type MarkdownViewProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -6295,6 +6318,8 @@ export type RichProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -6747,6 +6772,8 @@ export type ImageProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -7216,6 +7243,8 @@ export type SvgProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -7796,6 +7825,8 @@ export type Scene3DProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -8271,6 +8302,8 @@ export type CanvasProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -8755,6 +8788,8 @@ export type CheckboxProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -9217,6 +9252,8 @@ export type InputProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -9562,6 +9599,10 @@ export type InputProps = {
 	-- The text on Enter, or on leaving the input changed: where an
 	-- inspector's field applies, and undo records.
 	on_commit: ((text: string) -> ...unknown)?,
+	-- The text as it is submitted: Enter in a one-line input (Shift+Enter
+	-- is the input's), ⌘Enter (Ctrl+Enter off macOS) in a textarea, whose
+	-- plain Enter inserts a line break. A composer's send.
+	on_submit: ((text: string) -> ...unknown)?,
 	label: Label?,
 	-- input only: several lines (textarea always has them).
 	multiline: boolean?,
@@ -9884,6 +9925,8 @@ export type ProgressProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -10337,6 +10380,8 @@ export type SliderProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -10805,6 +10850,8 @@ export type SegmentedProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -11269,6 +11316,8 @@ export type StepperProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -11734,6 +11783,8 @@ export type DisclosureProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -12210,6 +12261,8 @@ export type AccordionProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -12662,6 +12715,8 @@ export type SectionProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -13135,6 +13190,8 @@ export type SeparatorProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -13593,6 +13650,8 @@ export type TabsProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -14073,6 +14132,8 @@ export type TreeProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -14549,6 +14610,8 @@ export type DataGridProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -15021,6 +15084,8 @@ export type CalendarProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -15486,6 +15551,8 @@ export type DatePickerProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -15949,6 +16016,8 @@ export type TimeFieldProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -16411,6 +16480,8 @@ export type ComboboxProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -16881,6 +16952,8 @@ export type CommandPaletteProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -17339,6 +17412,8 @@ export type SelectProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -17804,6 +17879,8 @@ export type SplitProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -18174,7 +18251,7 @@ export type SplitProps = {
 export type ListEstimateText = {
 	-- The field holding it.
 	field: string,
-	-- Its font's size (14), and a line's height (1.4 times that).
+	-- Its font's size (14), and a line's height (1.3 times that).
 	size: number?,
 	line: number?,
 	-- A narrow character's average width in ems (0.5); wide ones count an em.
@@ -18325,6 +18402,8 @@ export type ListProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -18877,6 +18956,8 @@ export type LayerProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -19349,6 +19430,8 @@ export type ModalProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -19839,6 +19922,8 @@ export type PopoverProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -20339,6 +20424,8 @@ export type MenuItemProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -20796,6 +20883,8 @@ export type SubmenuProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -21277,6 +21366,8 @@ export type WebViewProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -21762,6 +21853,8 @@ export type TerminalProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -22215,6 +22308,8 @@ export type HostViewProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -22668,6 +22763,8 @@ export type SlotProps = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -23023,31 +23120,80 @@ export type ModuleOverride = {
 	-- The replacement, relative to the script: "./card".
 	with: string,
 }
--- A script's node at an element of the root script's, by `target`
--- (`"#save"`, `"hook:toolbar.save"`, `".session-row"`,
--- `"#sidebar >> .session-row"`, `ui.selector('role:button "Save"')`):
--- before it, after it, or in its place.
+-- A script's node at an element, by `target` (`"#save"`,
+-- `"hook:toolbar.save"`, `".session-row"`, `"#sidebar >> .session-row"`,
+-- `ui.selector('role:button "Save"')`): before it, after it, or in its
+-- place. The app's elements and what other owners added are targets;
+-- what this script added is not.
 export type HookContribution = {
 	target: HookTarget | HookChain | Selector,
 	before: Node?,
 	after: Node?,
 	replace: Node?,
+	-- The element's first child, its own children kept.
+	prepend: Node?,
+	-- The element's last child, its own children kept.
+	append: Node?,
+	-- `true`: the element isn't built at all; as the removal
+	-- goes (the script reloads without it), it is built fresh.
+	remove: boolean?,
+	-- The element inside what this makes of it: given `el`, a
+	-- node standing for the element, it returns a node holding `el`. Run
+	-- once, as a component is; wraps stack by `priority`, the lowest
+	-- innermost, and the element keeps its state as they come and go (the
+	-- first owner wrapping builds the interface again, once).
+	wrap: ((el: Node) -> Node)?,
+	-- Where it goes among what other owners add at its target:
+	-- lower first (default 0), then by script, then as each added. A whole
+	-- number.
+	priority: number?,
 }
--- A script's functions over an element of the root script's, by `target`:
--- each takes the prop's value as it is and returns it changed, run again
--- when what it reads changes. A tooltip's text
--- passes through as the element is built.
+-- A handler as a filter sees it: the element's own (`original`, called
+-- with what it should be given) and what the handler was called with.
+export type HandlerFilter = (original: (...any) -> any, ...any) -> any
+-- What a script does to an element's props, by `target`: a function takes
+-- the prop's value as it is and returns it changed, run again when what it
+-- reads changes; a value (or a state, followed) sets it. Any style filters
+-- (`bg = "$accent"`, `p = function(p) return p * 2 end`, or several as
+-- `style = { … }`), as do its classes and its handlers. A tooltip's text
+-- and the classes pass through as the element is built.
 export type HookFilter = {
 	target: HookTarget | HookChain | Selector,
-	text: ((text: string) -> string)?,
-	label: ((label: string?) -> string?)?,
-	hidden: ((hidden: boolean) -> boolean)?,
-	disabled: ((disabled: boolean) -> boolean)?,
-	tooltip: ((tooltip: string) -> string)?,
-	items: ((items: { any }) -> { any })?,
+	text: (string | (text: string) -> string)?,
+	label: (string | (label: string?) -> string?)?,
+	hidden: (boolean | State<boolean> | (hidden: boolean) -> boolean)?,
+	disabled: (boolean | State<boolean> | (disabled: boolean) -> boolean)?,
+	tooltip: (string | (tooltip: string) -> string)?,
+	items: ({ any } | (items: { any }) -> { any })?,
 	-- Its children's ids (a position, from 1, for one without): those it
 	-- returns go first, in that order, the rest after them.
 	order: ((ids: { string | number }) -> { string | number })?,
+	-- Its classes, one string of names ("card selected").
+	class: (string | (classes: string) -> string)?,
+	-- Its styles, each a value or a function of the element's.
+	style: { [string]: any }?,
+	on_click: HandlerFilter?,
+	on_press: HandlerFilter?,
+	on_release: HandlerFilter?,
+	on_aux_click: HandlerFilter?,
+	on_double_click: HandlerFilter?,
+	on_pointer_lock: HandlerFilter?,
+	on_navigate: HandlerFilter?,
+	on_file_drop: HandlerFilter?,
+	on_file_hover: HandlerFilter?,
+	on_hover: HandlerFilter?,
+	on_pointer_move: HandlerFilter?,
+	on_key: HandlerFilter?,
+	on_key_up: HandlerFilter?,
+	on_focus: HandlerFilter?,
+	on_blur: HandlerFilter?,
+	on_wheel: HandlerFilter?,
+	on_pinch: HandlerFilter?,
+	-- A style by its name (`bg`, `p`, `opacity`…), as `style`'s.
+	[string]: any,
+	-- Where the filter goes among other owners' at its target
+	-- (as `ui.contribute`'s `priority`).
+	priority: number?,
 }
 -- How `ui.each` rows slide when the list moves them: `true` (a spring,
 -- bounce .1 over 400 ms), an ease, `{ duration, ease }`, `{ bounce,
@@ -23172,6 +23318,8 @@ export type EachOptions = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -23640,6 +23788,8 @@ export type PresenceOptions = {
 	hue_rotate: Props_hue_rotate,
 	sepia: Props_sepia,
 	invert: Props_invert,
+	filter: Props_filter,
+	clip_path: Props_clip_path,
 	blend: Props_blend,
 	blur: Props_blur,
 	backdrop_blur: Props_backdrop_blur,
@@ -24205,8 +24355,16 @@ declare ui: {
 	-- What `build` makes of the value, entering and exiting as it changes;
 	-- nil shows nothing. The value is `any`, as `each`'s item is.
 	presence: (value: string | Readable<unknown> | (() -> unknown), build: (value: any) -> Node, opts: PresenceOptions?) -> Node,
+	-- `node`, moved with its nodes and state rather than built again when
+	-- a rebuild takes it out and mounts the same `key` elsewhere before the
+	-- next frame (a wrapper coming or going around it, a panel moving to
+	-- another column); a key not mounted again by then goes as any removal
+	-- does. One mount per key at a time.
+	portable: (key: string, node: Node) -> Node,
 	-- Where scripts' contributions to `name` go: an extension point.
-	-- `context` reaches what is contributed to
+	-- Deprecated: a named element is one already (`ui.column { id =
+	-- "sidebar" }`, which `ui.contribute { target = "#sidebar", append =
+	-- node }` reaches). `context` reaches what is contributed to
 	-- it: a contributed component gets it as `props.slot` (one component,
 	-- an instance per slot: a panel per pane).
 	slot: (name: string, props: SlotProps?) -> Node,

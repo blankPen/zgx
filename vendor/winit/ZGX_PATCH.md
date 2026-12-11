@@ -486,3 +486,24 @@ come with the key event: every other kind — an input mode, Pinyin's and a
 third-party IME's alike — is an input method's, and its commit is reported
 now while the key event after it is not (`insert_text` in
 `platform_impl/macos/view.rs`).
+## X11: a pointer moving on the screen is a move in a window that moved
+
+winit reported an XInput2 motion as `CursorMoved` only when its place in
+the window changed. A window an app moves under the pointer (zgx's tab
+drag, `View::drag_moves_window`) has the pointer at the same place in it
+after each step it has caught up with, so the next step went unreported and
+the window stopped a step short. A motion is now reported when its place on
+the screen changed too (`SharedState::cursor_root_pos`,
+`xinput2_mouse_motion` in `platform_impl/linux/x11/event_processor.rs`).
+
+## Wayland: a scroll says when the compositor says it happened
+
+A `wl_pointer.axis` event carries the compositor's time (milliseconds,
+libinput's `CLOCK_MONOTONIC`), which winit dropped. An app busy drawing, or
+descheduled, takes a swipe's events together, so when they arrive says
+little of how fast the fingers moved. The event sink keeps each window
+event's time beside it (`event_loop/sink.rs`; the pointer's axis sets it,
+`seat/pointer/mod.rs`), and the loop sets it while the event's callback runs
+(`event_loop/mod.rs`): `winit::platform::wayland::event_time`
+(`src/platform/wayland.rs`). zgx-desktop times a paged view's lift by it;
+`scripts/paging_smoke.py`'s "flick-taken-late" stops the app during a flick.

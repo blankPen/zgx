@@ -20,6 +20,16 @@ process, unless the crate is built with debug assertions
 it. It prints `ndebug` as `links` metadata, which zgx-script reads
 (`DEP_LUA_NDEBUG`) to warn of a release build that has the asserts anyway.
 
+## The C++ runtime linked statically, when asked (0.13.2)
+
+A prebuilt library linking Luau (zgx-c's, for Odin apps) needs the C++ runtime
+Luau's code calls. Linked as a shared libstdc++, it runs only on systems whose
+libstdc++.so is as new as the build machine's. With `ZGX_STATIC_CXX` set
+(`bindings/odin/build.sh` sets it on Linux), `build/find_vendored.rs` asks the
+C++ compiler for its own `libstdc++.a`, adds its folder to the link search and
+has luau0-src link `static=stdc++`, so what links this crate carries the
+runtime. A compiler without one fails the build, saying so. Unset (every other
+build, and every app built from crates.io), nothing changes.
 ## The crates.io name, for an app that also links crates.io `mlua`
 
 `zgx-mlua-sys` links `lua`, and so does crates.io `mlua-sys`: an app using this

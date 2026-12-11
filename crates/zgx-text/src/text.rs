@@ -20,18 +20,46 @@ pub fn glyph_image(
     if size.is_nan() || size > MAX_GLYPH_SIZE {
         return None;
     }
-    // swash's, thickened by `SMOOTHING` as CoreGraphics would (zgx's swash
-    // fork, `Render::dilate_box`); Core Text's only for a face whose shapes
-    // swash can't draw (macOS 26's PingFang, `hvgl` only).
-    let image = swash.get_image_uncached(fonts, key);
+    // On macOS, Core Text's, as macOS and Chrome draw it: swash's outlines
+    // cover the same area, but Core Graphics' coverage differs at small
+    // sizes (a stem's top row whole where swash's is half), so a line of
+    // Geist at 12px had 5% less ink than Chrome's and AppKit's, which match.
+    // Elsewhere, and for a colour face or one Core Text can't read, swash's,
+    // thickened by `SMOOTHING` as CoreGraphics would (zgx's swash fork,
+    // `Render::dilate_box`).
     #[cfg(target_os = "macos")]
-    if image
-        .as_ref()
-        .is_none_or(|image| image.placement.width == 0 || image.placement.height == 0)
-    {
-        return crate::core_text_glyphs::glyph_image(fonts, key).or(image);
+    if let Some(image) = crate::core_text_glyphs::glyph_image(fonts, key) {
+        return Some(image);
     }
-    image
+    swash.get_image_uncached(fonts, key)
+}
+/// `glyph_image` of each of `keys`, in `images` by index: Core Text's
+/// drawn on the system's threads at once (a page's first frame draws a
+/// thousand or more); one after another if one is too large for it.
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub fn glyph_images(
+    swash: &mut cosmic_text::SwashCache,
+    fonts: &mut FontSystem,
+    keys: &[cosmic_text::CacheKey],
+    images: &mut Vec<Option<cosmic_text::SwashImage>>,
+) {
+    let fits = |key: &cosmic_text::CacheKey| {
+        let size = f32::from_bits(key.font_size_bits);
+        !size.is_nan() && size <= MAX_GLYPH_SIZE
+    };
+    #[cfg(target_os = "macos")]
+    if keys.iter().all(fits) {
+        crate::core_text_glyphs::glyph_images(fonts, keys, images);
+        for (image, &key) in images.iter_mut().zip(keys) {
+            if image.is_none() {
+                *image = swash.get_image_uncached(fonts, key);
+            }
+        }
+        return;
+    }
+    images.clear();
+    images.extend(keys.iter().map(|&key| glyph_image(swash, fonts, key)));
 }
 /// How macOS's font smoothing thickens text of colour `color` (its alpha
 /// aside), for `smoothed`: 0 not at all (off macOS, and where the user
@@ -129,6 +157,95 @@ pub const MAX_GLYPH_SIZE: f32 = 2048.;
 use std::{ops::Range, sync::Arc};
 use unicode_segmentation::UnicodeSegmentation;
 use zgx::scene::Rect;
+/// How far apart `font`'s lines are at `size`: its line height, or for
+/// `normal` what Chrome gives CSS's, from the first face its family has
+/// (its ascent, descent and line gap, `Font::line_metrics`, each rounded to
+/// a whole pixel, then summed). Normal at a device scale
+/// (`LineHeight::normal_at`) rounds each to a whole device pixel, as Chrome
+/// does at that scale: in points, a multiple of a device pixel.
+pub fn line_pitch(fonts: &mut FontSystem, font: &zgx::text_layout::FontStyle, size: f32) -> f32 {
+    match font.line_height.pixels() {
+        Some(pixels) => pixels,
+        None => normal_pitch(fonts, font, size),
+    }
+}
+
+fn normal_pitch(fonts: &mut FontSystem, font: &zgx::text_layout::FontStyle, size: f32) -> f32 {
+    use zgx::text_layout::FontFamily;
+    // Kept by the style's own fields as they are, a named family by its
+    // name's allocation, which every copy of a style shares.
+    let name = match &font.family {
+        FontFamily::Named(name) => std::sync::Arc::as_ptr(name).cast::<u8>() as usize,
+        FontFamily::SansSerif => 1,
+        FontFamily::Serif => 2,
+        FontFamily::Monospace => 3,
+    };
+    // A device scale's bits above the weight's 10 (`scale_bits`); none at
+    // 1x.
+    let key = cosmic_text::PitchKey {
+        words: u64::from(size.to_bits()) << 32
+            | u64::from(font.line_height.scale_bits())
+            | u64::from(font.weight) << 1
+            | u64::from(font.italic),
+        name,
+    };
+    match fonts.kept_line_pitch(key) {
+        Some(pitch) => pitch,
+        None => new_pitch(fonts, font, size, key),
+    }
+}
+
+/// `normal_pitch` of a style and size not kept: worked out and kept.
+#[inline(never)]
+fn new_pitch(
+    fonts: &mut FontSystem,
+    font: &zgx::text_layout::FontStyle,
+    size: f32,
+    key: cosmic_text::PitchKey,
+) -> f32 {
+    use zgx::text_layout::FontFamily;
+    let clamped = if size.is_finite() { size.max(1.) } else { 1. };
+    // On macOS Chrome, as Safari, gives Times, Helvetica and Courier the
+    // vertical metrics of their Windows counterparts: 15% more ascent.
+    let adjusted = |family: &str| {
+        cfg!(target_os = "macos") && matches!(family, "Times" | "Helvetica" | "Courier")
+    };
+    let scale = font.line_height.normal_scale().unwrap_or(1.);
+    fonts.primary_line_pitch(
+        key,
+        || cosmic_text::PitchAsk {
+            family: family_of(font),
+            attrs: attrs(font, clamped),
+            held: match &font.family {
+                FontFamily::Named(name) => Some(name),
+                _ => None,
+            },
+        },
+        adjusted,
+        |found| match found {
+            Some((metrics, adjusted)) => skia_pitch(metrics, adjusted, clamped, scale),
+            None => font.line_height.resolve(size),
+        },
+    )
+}
+
+/// A face's pitch at `size` from its ascent, descent and line gap in ems,
+/// each rounded to a whole device pixel at `scale` as Skia rounds them
+/// (half up), the ascent grown by `adjusted`'s 15% (`normal_pitch`), in
+/// points. Chrome lays out at the device's scale, so its fonts' metrics
+/// round there: 12 px of Geist is 31 device pixels at 2x, twice 15.5, not
+/// 16. Worked out once a face, size and scale
+/// (`FontSystem::primary_line_pitch`).
+fn skia_pitch([ascent, descent, gap]: [f32; 3], adjusted: bool, size: f32, scale: f32) -> f32 {
+    let device = size * scale;
+    let round = |ems: f32| (ems * device + 0.5).floor();
+    let (mut ascent, descent) = (round(ascent), round(descent));
+    if adjusted {
+        ascent += ((ascent + descent) * 0.15 + 0.5).floor();
+    }
+    (ascent + descent + round(gap)) / scale
+}
+
 /// The width text wraps at: the box's, and a thousandth of a point more.
 /// A box sized to its text gets that width back through layout arithmetic
 /// (a bubble's padding added, then taken off), where a float's last bit
@@ -224,6 +341,28 @@ fn font_features(settings: &[([u8; 4], u32)]) -> cosmic_text::FontFeatures {
         features.set(cosmic_text::FeatureTag::new(tag), *value);
     }
     features
+}
+/// The family, weight and style `attrs` gives `font`.
+fn family_of(
+    font: &zgx::text_layout::FontStyle,
+) -> (Family<'_>, cosmic_text::Weight, cosmic_text::Style) {
+    use zgx::text_layout::FontFamily;
+    let family = match &font.family {
+        FontFamily::SansSerif => Family::SansSerif,
+        FontFamily::Serif => Family::Serif,
+        FontFamily::Monospace => Family::Monospace,
+        FontFamily::Named(name) => Family::Name(name),
+    };
+    let style = if font.italic {
+        cosmic_text::Style::Italic
+    } else {
+        cosmic_text::Style::Normal
+    };
+    (
+        family,
+        cosmic_text::Weight(font.weight.clamp(1, 1000)),
+        style,
+    )
 }
 // Inlined where it is called, as it was before `spaced` took the rare part
 // out of it (LTO had stopped inlining it into the text cache).
@@ -401,6 +540,9 @@ pub struct ShapedText {
     text: Arc<str>,
     line_offsets: Vec<usize>,
     line_height: f32,
+    /// Whether `buffer` ends with a synthetic `'…'` appended by truncation
+    /// (`glyph.metadata == usize::MAX`), which is not part of `self.text`.
+    has_ellipsis: bool,
 }
 impl ShapedText {
     /// `text` shaped in the default font at `font_size`, wrapped at `width`
@@ -423,7 +565,7 @@ impl ShapedText {
     ) -> Self {
         let text = text.into();
         let size = font_size.max(1.);
-        let line_height = font.line_height.resolve(size);
+        let line_height = line_pitch(fonts, font, size);
         let mut buffer = Buffer::new_empty(Metrics::new(size, line_height));
         buffer.set_size(wrap_width(width), None);
         set_buffer_text(fonts, &mut buffer, &text, font, size);
@@ -454,6 +596,7 @@ impl ShapedText {
             text,
             line_offsets,
             line_height,
+            has_ellipsis: false,
         }
     }
     /// Shape all styled spans together, preserving paragraph bidi and wrapping.
@@ -462,15 +605,17 @@ impl ShapedText {
         rich: &zgx::rich_text::RichText,
         width: Option<f32>,
     ) -> Self {
-        let mut buffer = rich_buffer(fonts, rich, width, None);
+        let (mut buffer, has_ellipsis) = rich_buffer_with_ellipsis(fonts, rich, width, None);
         let line_height = rich
             .runs()
             .first()
-            .map_or(1., |run| run.font.line_height.resolve(run.font_size));
+            .map_or(1., |run| line_pitch(fonts, &run.font, run.font_size));
         // An editor's line ending in a break of its own (U+001E) keeps its
-        // last row whatever its options.
-        if ((rich.options() == Default::default() && rich.text().ends_with(['\r', '\n']))
-            || rich.text().ends_with('\u{1e}'))
+        // last row whatever its options, unless truncation already cut it off
+        // and appended a synthetic ellipsis.
+        if !has_ellipsis
+            && ((rich.options() == Default::default() && rich.text().ends_with(['\r', '\n']))
+                || rich.text().ends_with('\u{1e}'))
             && ends_open(&buffer)
         {
             let font = rich.runs().last().unwrap();
@@ -508,6 +653,7 @@ impl ShapedText {
             text: rich.text_arc(),
             line_offsets,
             line_height,
+            has_ellipsis,
         }
     }
     /// The text.
@@ -525,8 +671,21 @@ impl ShapedText {
     /// The caret position at `x`, `y`, if the text has one there.
     pub fn hit_test(&self, x: f32, y: f32) -> Option<TextCursor> {
         let cursor = self.buffer.hit(x, y)?;
+        let line_offset = *self.line_offsets.get(cursor.line)?;
+        let index = if self.has_ellipsis && cursor.line + 1 == self.buffer.lines.len() {
+            // The synthetic `'…'` appended by truncation sits at the end of the
+            // last buffer line and is not in `self.text`. Clamp hits on or past
+            // it to the end of the real text prefix on that line in O(1).
+            let limit = self.buffer.lines[cursor.line]
+                .text()
+                .strip_suffix('…')
+                .map_or(cursor.index, str::len);
+            cursor.index.min(limit)
+        } else {
+            cursor.index
+        };
         Some(TextCursor {
-            byte_index: self.line_offsets.get(cursor.line)? + cursor.index,
+            byte_index: line_offset + index,
             affinity: cursor.affinity,
         })
     }
@@ -542,7 +701,12 @@ impl ShapedText {
             if run.glyphs.is_empty() && cursor.byte_index == offset {
                 return Some(Rect::new(0., run.line_top, 1., run.line_height));
             }
+            let mut has_real = false;
             for glyph in run.glyphs {
+                if glyph.metadata == usize::MAX {
+                    continue;
+                }
+                has_real = true;
                 let start = offset + glyph.start;
                 let end = offset + glyph.end;
                 if cursor.byte_index < start || cursor.byte_index > end {
@@ -569,6 +733,13 @@ impl ShapedText {
                 }
                 fallback = Some(rect);
             }
+            if !has_real
+                && self.has_ellipsis
+                && let Some(first) = run.glyphs.first()
+                && cursor.byte_index == offset + first.start
+            {
+                return Some(Rect::new(0., run.line_top, 1., run.line_height));
+            }
         }
         fallback
     }
@@ -583,6 +754,9 @@ impl ShapedText {
         for run in self.buffer.layout_runs() {
             let offset = self.line_offsets[run.line_i];
             for glyph in run.glyphs {
+                if glyph.metadata == usize::MAX {
+                    continue;
+                }
                 let end = offset + glyph.end;
                 if end <= byte_index && before.is_none_or(|(at, _)| end >= at) {
                     let x = if glyph.level.is_rtl() {
@@ -615,6 +789,22 @@ impl ShapedText {
     /// Its line pitch.
     pub fn line_height(&self) -> f32 {
         self.line_height
+    }
+    /// Each visual line's baseline from its top, as it is drawn.
+    #[doc(hidden)]
+    pub fn baselines(&self) -> Vec<f32> {
+        self.buffer.layout_runs().map(|run| run.line_y).collect()
+    }
+    /// Each visual line's baseline from its top in device pixels at
+    /// `scale`, where the renderer draws it (`drawn_baseline`).
+    #[doc(hidden)]
+    pub fn drawn_baselines(&self, scale: f32) -> Vec<f32> {
+        let (mut runs, mut at) = (self.buffer.layout_runs(), Baselines::default());
+        let mut out = Vec::new();
+        while let Some(run) = runs.next() {
+            out.push(at.of(&run, &runs, scale));
+        }
+        out
     }
 }
 
@@ -701,9 +891,10 @@ pub(crate) fn inline_box_places<'a>(
     let mut boxes = Vec::new();
     for run in runs {
         for glyph in run.glyphs {
-            if glyph
-                .cache_key_flags
-                .contains(cosmic_text::CacheKeyFlags::INLINE_BOX)
+            if glyph.metadata != usize::MAX
+                && glyph
+                    .cache_key_flags
+                    .contains(cosmic_text::CacheKeyFlags::INLINE_BOX)
             {
                 boxes.push((
                     line_starts.get(run.line_i).copied().unwrap_or(0) + glyph.start,
@@ -796,19 +987,32 @@ impl zgx::text_layout::TextLayout for ShapedText {
         let mut lines = Vec::new();
         for run in self.buffer.layout_runs() {
             let offset = self.line_offsets[run.line_i];
-            // (start, end, x, width, right to left), by start.
+            // (start, end, x, width, right to left), by start; skip synthetic
+            // truncation ellipsis glyphs (`metadata == usize::MAX`), whose
+            // byte range does not belong to `self.text`.
             let mut clusters: Vec<(usize, usize, f32, f32, bool)> = run
                 .glyphs
                 .iter()
+                .filter(|g| g.metadata != usize::MAX)
                 .map(|g| (offset + g.start, offset + g.end, g.x, g.w, g.level.is_rtl()))
                 .collect();
             #[cfg(test)]
             GLYPH_STEPS.with(|steps| steps.set(steps.get() + clusters.len()));
             clusters.sort_by_key(|c| c.0);
             let Some(start) = clusters.first().map(|c| c.0) else {
-                // An empty line: its caret at its start.
+                // An empty or ellipsis-only line: its caret at its start.
+                let at = if self.has_ellipsis {
+                    run.glyphs
+                        .iter()
+                        .map(|g| offset + g.start)
+                        .min()
+                        .unwrap_or(offset)
+                        .min(self.text.len())
+                } else {
+                    offset
+                };
                 lines.push(zgx::text_layout::LineCarets {
-                    range: offset..offset,
+                    range: at..at,
                     top: run.line_top,
                     height: run.line_height,
                     carets: vec![0.],
@@ -863,6 +1067,9 @@ impl zgx::text_layout::TextLayout for ShapedText {
         for run in self.buffer.layout_runs() {
             let offset = self.line_offsets[run.line_i];
             for glyph in run.glyphs {
+                if glyph.metadata == usize::MAX {
+                    continue;
+                }
                 clusters.push((
                     offset + glyph.start,
                     offset + glyph.end,
@@ -963,20 +1170,28 @@ impl zgx::text_layout::TextLayout for ShapedText {
         };
         let offset = self.line_offsets[run.line_i];
         let line_len = self.buffer.lines[run.line_i].text().len();
-        let start = run
-            .glyphs
-            .iter()
-            .map(|glyph| glyph.start)
-            .min()
-            .unwrap_or(0)
-            .min(line_len);
-        let end = run
-            .glyphs
-            .iter()
-            .map(|glyph| glyph.end)
-            .max()
-            .unwrap_or(0)
-            .min(line_len);
+        let mut real = run.glyphs.iter().filter(|g| g.metadata != usize::MAX);
+        let (start, end) = match real.next() {
+            Some(first) => {
+                let (s, e) = real.fold((first.start, first.end), |(s, e), g| {
+                    (s.min(g.start), e.max(g.end))
+                });
+                (s.min(line_len), e.min(line_len))
+            }
+            None => {
+                let at = if self.has_ellipsis {
+                    run.glyphs
+                        .iter()
+                        .map(|g| g.start)
+                        .min()
+                        .unwrap_or(0)
+                        .min(self.text.len().saturating_sub(offset))
+                } else {
+                    0
+                };
+                (at, at)
+            }
+        };
         (
             TextPosition {
                 byte_offset: offset + start,
@@ -1015,12 +1230,193 @@ impl Default for CpuTextRaster {
 /// What a text is laid out from: its text, size, box's width and height
 /// (their bits) and font.
 type LayoutKey = (String, u32, u32, u32, zgx::text_layout::FontStyle);
+/// Runs that say each one's strut (`LayoutRunIter::last_strut`): the
+/// ascent, descent and line height of the text that sets its line's
+/// baseline, from which `Baselines` places it.
+#[doc(hidden)]
+pub trait StrutRuns<'a>: Iterator<Item = cosmic_text::LayoutRun<'a>> {
+    /// The strut of the run `next` last gave (zeros: none).
+    fn strut(&self) -> [f32; 3];
+}
+impl<'a> StrutRuns<'a> for cosmic_text::LayoutRunIter<'a> {
+    #[inline]
+    fn strut(&self) -> [f32; 3] {
+        self.last_strut()
+    }
+}
+/// A canvas's cached lines (`TextRaster::layout`) as runs, each with its
+/// strut.
+#[doc(hidden)]
+pub struct LaidRuns<'a> {
+    lines: std::slice::Iter<'a, LaidLine>,
+    strut: [f32; 3],
+}
+impl<'a> LaidRuns<'a> {
+    pub fn new(lines: &'a [LaidLine]) -> Self {
+        Self {
+            lines: lines.iter(),
+            strut: [0.; 3],
+        }
+    }
+}
+impl<'a> Iterator for LaidRuns<'a> {
+    type Item = cosmic_text::LayoutRun<'a>;
+    fn next(&mut self) -> Option<Self::Item> {
+        let line = self.lines.next()?;
+        self.strut = line.strut;
+        Some(line.run())
+    }
+}
+impl<'a> StrutRuns<'a> for LaidRuns<'a> {
+    fn strut(&self) -> [f32; 3] {
+        self.strut
+    }
+}
+/// Where each line's baseline is drawn, in whole device pixels from its
+/// text's top at a scale, as CSS lays a line out there (Blink's
+/// `FontHeight`, at the zoom a device scale is): its strut's ascent and
+/// descent each rounded to a pixel, the strut's leading split with the half
+/// above floored, the baseline that half and the ascent below the line's
+/// top, and as far again below that as layout put it below the strut's own
+/// place (a box reaching above the strut in a CSS line box: none in a line
+/// of text alone). A line as tall as its strut's ascent and descent (CSS's
+/// `normal`, which Chrome works out in device pixels, so a pixel more or
+/// less than this at 2x) has no leading. A run without a strut keeps its
+/// own baseline.
+///
+/// A line's strut is looked up only when its height or its baseline's place
+/// in it differs from the line before (in any text: a terminal's rows, a
+/// list's, are mostly one) and from the few placed before it (a list whose
+/// rows alternate a title and its detail); two struts of one height putting
+/// a baseline at exactly one place share a pixel.
+#[doc(hidden)]
+pub struct Baselines {
+    kept: Placed,
+}
+/// What `Baselines` last worked out, for lines of `height` with the baseline
+/// `offset` below their top at `scale`: a line's baseline, `less` above its
+/// own, `above` device pixels lower.
+#[derive(Clone, Copy)]
+struct Placed {
+    height: f32,
+    offset: f32,
+    scale: f32,
+    less: f32,
+    above: f32,
+}
+/// How many placements `Baselines` keeps, the last first.
+const KEPT: usize = 4;
+thread_local! {
+    static PLACED: [std::cell::Cell<Placed>; KEPT] = const {
+        [const {
+            std::cell::Cell::new(Placed { height: f32::NAN, offset: 0., scale: 0., less: 0., above: 0. })
+        }; KEPT]
+    };
+}
+impl Default for Baselines {
+    fn default() -> Self {
+        Self {
+            kept: PLACED.with(|placed| placed[0].get()),
+        }
+    }
+}
+impl Baselines {
+    /// `run`'s baseline at `scale`, `runs` the iterator it came from.
+    #[inline]
+    pub fn of<'a>(
+        &mut self,
+        run: &cosmic_text::LayoutRun<'a>,
+        runs: &impl StrutRuns<'a>,
+        scale: f32,
+    ) -> f32 {
+        let offset = run.line_y - run.line_top;
+        let kept = self.kept;
+        if run.line_height != kept.height || offset != kept.offset || scale != kept.scale {
+            self.place(run.line_height, offset, runs.strut(), scale);
+        }
+        round_px((run.line_y - self.kept.less) * scale + self.kept.above)
+    }
+    #[cold]
+    #[inline(never)]
+    fn place(&mut self, height: f32, offset: f32, strut: [f32; 3], scale: f32) {
+        PLACED.with(|placed| {
+            // One placed before (not the last: `of` checked it), swapped
+            // with the last.
+            for kept in &placed[1..] {
+                let p = kept.get();
+                if p.height == height && p.offset == offset && p.scale == scale {
+                    kept.set(placed[0].get());
+                    placed[0].set(p);
+                    self.kept = p;
+                    return;
+                }
+            }
+            self.work_out(height, offset, strut, scale);
+            for i in (1..KEPT).rev() {
+                placed[i].set(placed[i - 1].get());
+            }
+            placed[0].set(self.kept);
+        });
+    }
+    /// The placement for lines of `height`, their baseline `offset` below
+    /// their top, at `scale`, from their strut.
+    #[inline(always)]
+    fn work_out(
+        &mut self,
+        height: f32,
+        offset: f32,
+        [ascent, descent, strut_height]: [f32; 3],
+        scale: f32,
+    ) {
+        let (less, above) = match strut_height > 0. {
+            // As the fork centres it (`LayoutRunIter`), so a line of text
+            // alone is exactly there.
+            true => {
+                let (a, d) = (round_px(ascent * scale), round_px(descent * scale));
+                let above = match strut_height == round_px(ascent) + round_px(descent) {
+                    true => a,
+                    false => floor_px((strut_height * scale - a - d) / 2.) + a,
+                };
+                ((strut_height - (ascent + descent)) / 2. + ascent, above)
+            }
+            false => (0., 0.),
+        };
+        self.kept = Placed {
+            height,
+            offset,
+            scale,
+            less,
+            above,
+        };
+    }
+}
+/// `x.round()` for a pixel coordinate (under 2^23), without the libm call
+/// x86-64's baseline makes of it: exact, halves away from zero.
+#[inline]
+fn round_px(x: f32) -> f32 {
+    let whole = x as i32 as f32;
+    match x - whole {
+        part if part >= 0.5 => whole + 1.,
+        part if part <= -0.5 => whole - 1.,
+        _ => whole,
+    }
+}
+/// `x.floor()` for a pixel coordinate (`round_px`).
+#[inline]
+fn floor_px(x: f32) -> f32 {
+    let whole = x as i32 as f32;
+    if x < whole { whole - 1. } else { whole }
+}
 /// A line of laid-out text: its index, baseline and glyphs, in points.
 #[doc(hidden)]
 pub struct LaidLine {
     pub line_i: usize,
     pub line_y: f32,
     pub glyphs: Vec<cosmic_text::LayoutGlyph>,
+    pub line_top: f32,
+    /// Its strut (`LayoutRunIter::last_strut`), from which the renderer
+    /// places its baseline (`Baselines`).
+    pub strut: [f32; 3],
 }
 impl LaidLine {
     /// It as a buffer's layout run (without its text or decorations).
@@ -1032,8 +1428,8 @@ impl LaidLine {
             glyphs: &self.glyphs,
             decorations: &[],
             line_y: self.line_y,
-            line_top: 0.,
-            line_height: 0.,
+            line_top: self.line_top,
+            line_height: self.strut[2],
             line_w: 0.,
         }
     }
@@ -1118,7 +1514,7 @@ impl CpuTextRaster {
                 }
             }
         }
-        (images, rich_decorations(&buffer, rich, &mut self.fonts))
+        (images, rich_decorations(&buffer, rich, &mut self.fonts, 1.))
     }
     /// Rasterize `text` at `size` in `font`, laid out in `width` by `height`:
     /// each glyph's position and image.
@@ -1131,7 +1527,8 @@ impl CpuTextRaster {
         font: &zgx::text_layout::FontStyle,
     ) -> Vec<(i32, i32, cosmic_text::SwashImage)> {
         let size = size.max(1.);
-        let mut buffer = Buffer::new_empty(Metrics::new(size, font.line_height.resolve(size)));
+        let line_height = line_pitch(&mut self.fonts, font, size);
+        let mut buffer = Buffer::new_empty(Metrics::new(size, line_height));
         buffer.set_size(wrap_width(Some(width)), Some(height));
         set_buffer_text(&mut self.fonts, &mut buffer, text, font, size);
         buffer.shape_until_scroll(&mut self.fonts, false);
@@ -1191,19 +1588,23 @@ impl CpuTextRaster {
             key,
             || {
                 let size = size.max(1.);
-                let mut buffer =
-                    Buffer::new_empty(Metrics::new(size, font.line_height.resolve(size)));
+                let line_height = line_pitch(fonts, font, size);
+                let mut buffer = Buffer::new_empty(Metrics::new(size, line_height));
                 buffer.set_size(wrap_width(Some(width)), Some(height));
                 set_buffer_text(fonts, &mut buffer, text, font, size);
                 buffer.shape_until_scroll(fonts, false);
-                buffer
-                    .layout_runs()
-                    .map(|run| LaidLine {
+                let mut runs = buffer.layout_runs();
+                let mut lines = Vec::new();
+                while let Some(run) = runs.next() {
+                    lines.push(LaidLine {
                         line_i: run.line_i,
                         line_y: run.line_y,
                         glyphs: run.glyphs.to_vec(),
-                    })
-                    .collect()
+                        line_top: run.line_top,
+                        strut: runs.strut(),
+                    });
+                }
+                lines.into()
             },
             |lines| {
                 text.len()
@@ -1917,12 +2318,26 @@ pub fn rich_buffer(
     width: Option<f32>,
     height: Option<f32>,
 ) -> Buffer {
+    rich_buffer_with_ellipsis(fonts, rich, width, height).0
+}
+fn rich_buffer_with_ellipsis(
+    fonts: &mut FontSystem,
+    rich: &zgx::rich_text::RichText,
+    width: Option<f32>,
+    height: Option<f32>,
+) -> (Buffer, bool) {
     let Some(limit) = clamp(rich) else {
-        return rich_buffer_raw(fonts, rich, width, height, false);
+        return (rich_buffer_raw(fonts, rich, width, height, false), false);
     };
     let original = rich_buffer_raw(fonts, rich, width, None, false);
     let rows = Rows::of(original.layout_runs(), &original.lines, limit);
-    truncated(fonts, rich, width, limit, &rows).unwrap_or(original)
+    match truncated(fonts, rich, width, limit, &rows) {
+        Some(buffer) => (
+            buffer,
+            rich.options().overflow == zgx::text_layout::TextOverflow::Ellipsis,
+        ),
+        None => (original, false),
+    }
 }
 /// The lines a clamped or ellipsized text keeps at most (`rich_buffer`),
 /// or None for one that is neither.
@@ -2055,7 +2470,7 @@ pub(crate) fn truncated(
         {
             let mut buffer = Buffer::new_empty(Metrics::new(
                 run.font_size,
-                run.font.line_height.resolve(run.font_size),
+                line_pitch(fonts, &run.font, run.font_size),
             ));
             buffer.set_size(wrap_width(width), None);
             set_buffer_text(fonts, &mut buffer, "", &run.font, run.font_size);
@@ -2284,7 +2699,8 @@ pub(crate) fn plain_buffer_unshaped(
     recycled: Vec<cosmic_text::BufferLine>,
 ) -> Buffer {
     let size = font_size.max(1.);
-    let mut buffer = Buffer::new_empty(Metrics::new(size, font.line_height.resolve(size)));
+    let line_height = line_pitch(fonts, font, size);
+    let mut buffer = Buffer::new_empty(Metrics::new(size, line_height));
     buffer.lines = recycled;
     set_buffer_text(fonts, &mut buffer, text, font, size);
     buffer
@@ -2323,7 +2739,7 @@ fn rich_buffer_built<const BOX_SPANS: bool>(
 ) -> Buffer {
     let base = rich.runs().first();
     let size = base.map_or(1., |run| run.font_size.max(1.));
-    let line_height = base.map_or(1., |run| run.font.line_height.resolve(size));
+    let line_height = base.map_or(1., |run| line_pitch(fonts, &run.font, size));
     let mut buffer = Buffer::new_empty(Metrics::new(size, line_height));
     buffer.lines = recycled;
     let default_font = zgx::text_layout::FontStyle::default();
@@ -2381,7 +2797,7 @@ fn rich_buffer_built<const BOX_SPANS: bool>(
                 attributes = attributes.inline_box(box_at(boxes, run.range.start));
             }
         }
-        let mut line_height = run.font.line_height.resolve(run.font_size.max(1.));
+        let mut line_height = line_pitch(fonts, &run.font, run.font_size.max(1.));
         // A span that is a box of its own: its padding is its box's, around
         // its line height (CSS's inline-flex).
         if BOX_SPANS && run.font.features.is_box_span() {
@@ -2521,6 +2937,51 @@ mod rich_tests {
             "the two families differ: {regular} {geist}"
         );
         assert_eq!(medium, regular, "its own Book, not Geist's Medium");
+    }
+    /// A feed whose messages go through more scripts and feature sets than
+    /// six (DejaVu Sans's Latin, Greek, Cyrillic, Armenian, Georgian, Hebrew
+    /// and Arabic, each plain and with tabular figures) makes each shape
+    /// plan once: with six kept, each message's words wanted the plans the
+    /// last ones had pushed out, and every word made one again.
+    #[test]
+    fn a_feed_in_many_scripts_makes_each_shape_plan_once() {
+        let mut fonts = bundled_test_fonts();
+        let words = [
+            "hello",
+            "καλημέρα",
+            "привет",
+            "բարեւ",
+            "გამარჯობა",
+            "שלום",
+            "مرحبا",
+        ];
+        let plain = FontStyle {
+            family: zgx::text_layout::FontFamily::Named("DejaVu Sans".into()),
+            ..Default::default()
+        };
+        let figures = FontStyle {
+            features: zgx::text_layout::FontFeatures::new([(*b"tnum", 1)]),
+            ..plain.clone()
+        };
+        let before = fonts.shape_plans_made();
+        let mut first = 0;
+        for message in 0..50 {
+            for font in [&plain, &figures] {
+                for word in words {
+                    // A word of its own each message (its figures take its
+                    // script), so none is one shaped before.
+                    let text = format!("{word}{message}");
+                    let _ = ShapedText::with_font(&mut fonts, text, 16., None, font);
+                }
+            }
+            if message == 0 {
+                first = fonts.shape_plans_made() - before;
+            }
+        }
+        // A plan for each script and feature set (and the figures' own
+        // left-to-right runs in Hebrew and Arabic), made by the first message.
+        assert!(first >= 2 * words.len(), "{first}");
+        assert_eq!(fonts.shape_plans_made() - before, first, "none made again");
     }
     #[test]
     fn one_line_ellipsis_cuts_inside_the_word_that_overflows() {
@@ -2909,6 +3370,266 @@ mod rich_tests {
         );
         assert_eq!(narrow.text(), content);
     }
+
+    #[test]
+    fn synthetic_ellipsis_never_panics_or_exposes_invalid_offsets() {
+        use zgx::text_layout::{TextAffinity, TextLayout, TextOptions, TextOverflow, TextPosition};
+        let mut fonts = bundled_test_fonts();
+        // Exercise:
+        // - 23-byte ASCII truncated at byte 21 -> synthetic `'…'` ends at 24 > 23 (live crash)
+        // - multi-byte UTF-8 (`'ô'`, `'é'`, CJK, ZWJ emoji) where `cut + 3` lands mid-char
+        // - ellipsis-only lines at ultra-narrow widths (single-line and multi-line)
+        // - RTL & mixed BiDi truncation
+        // - trailing U+001E editor break with ellipsis truncation
+        let cases = [
+            ("mention_target_file.txt", 1), // 23 bytes
+            ("café hôtel résumé naïve", 1),
+            ("aôbôcôdôeôfôgôhô", 1),
+            ("alpha βeta 👩‍💻 gamma δelta", 1),
+            ("中文测试文本截断边界", 1),
+            ("line one\nvery_long_second_line_here", 2),
+            ("line one\n\nline three overflow", 2),
+            ("שלום עולם ועוד מילים ארוכות", 1),
+            ("abc שלום עולם xyz overflow", 1),
+            ("truncated editor line\u{1e}", 1),
+        ];
+        let mut saw_oob_ellipsis = false;
+        let mut saw_midchar_ellipsis = false;
+        let mut saw_ellipsis_only = false;
+        for (content, clamp) in cases {
+            let rich = RichText::new(
+                content,
+                vec![TextRun {
+                    range: 0..content.len(),
+                    font: FontStyle {
+                        family: zgx::text_layout::FontFamily::from("DejaVu Sans"),
+                        ..Default::default()
+                    },
+                    font_size: 16.,
+                    ..Default::default()
+                }],
+            )
+            .unwrap()
+            .with_options(TextOptions {
+                overflow: TextOverflow::Ellipsis,
+                line_clamp: std::num::NonZeroU32::new(clamp),
+            });
+            let full_w = ShapedText::with_runs(&mut fonts, &rich, None).size().0;
+            // Sweep from ultra-narrow (ellipsis-only) up past full width (no truncation).
+            let mut widths: Vec<f32> = vec![1., 4., 12., 24., 40., 64., 96., 128., full_w + 40.];
+            // Dense sweep near full width so `cut = len - 1` or `len - 2` (`cut + 3 > len`) hits.
+            for step in 1..=25 {
+                let w = (full_w - step as f32 * 2.5).max(1.);
+                widths.push(w);
+            }
+            let boundaries: Vec<usize> = content
+                .grapheme_indices(true)
+                .map(|(i, _)| i)
+                .chain([content.len()])
+                .collect();
+            for width in widths {
+                let layout = ShapedText::with_runs(&mut fonts, &rich, Some(width));
+                let has_synth = layout
+                    .buffer
+                    .layout_runs()
+                    .flat_map(|r| r.glyphs)
+                    .any(|g| g.metadata == usize::MAX);
+                assert_eq!(layout.has_ellipsis, has_synth, "{content:?} w={width}");
+                for run in layout.buffer.layout_runs() {
+                    let offset = layout.line_offsets[run.line_i];
+                    if !run.glyphs.is_empty() && run.glyphs.iter().all(|g| g.metadata == usize::MAX)
+                    {
+                        saw_ellipsis_only = true;
+                    }
+                    for g in run.glyphs {
+                        if g.metadata == usize::MAX {
+                            let end = offset + g.end;
+                            if end > content.len() {
+                                saw_oob_ellipsis = true;
+                            } else if !content.is_char_boundary(end) {
+                                saw_midchar_ellipsis = true;
+                            }
+                        }
+                    }
+                }
+                // 1. line_carets (the live accessibility crash path)
+                let lines = layout.line_carets(content).expect("matching text");
+                for pair in lines.windows(2) {
+                    assert!(
+                        pair[0].range.end <= pair[1].range.start,
+                        "{content:?} w={width}: non-monotonic ranges {:?} {:?}",
+                        pair[0].range,
+                        pair[1].range
+                    );
+                }
+                for line in &lines {
+                    let slice = content.get(line.range.clone()).unwrap_or_else(|| {
+                        panic!(
+                            "{content:?} w={width}: invalid range {:?} (len {})",
+                            line.range,
+                            content.len()
+                        )
+                    });
+                    assert_eq!(
+                        line.carets.len(),
+                        slice.graphemes(true).count() + 1,
+                        "{content:?} w={width} {:?}",
+                        line.range
+                    );
+                    assert!(line.carets.iter().all(|x| x.is_finite()));
+                }
+                // 2. carets_x for every grapheme boundary + end
+                let xs = layout.carets_x(&boundaries);
+                assert_eq!(xs.len(), boundaries.len());
+                assert!(xs.iter().all(|x| x.is_finite()));
+                // 3. caret, caret_position, visual_line_range, visual_line_edge
+                for &at in &boundaries {
+                    for affinity in [TextAffinity::Before, TextAffinity::After] {
+                        let pos = TextPosition {
+                            byte_offset: at,
+                            affinity,
+                        };
+                        let rect = layout.caret_position(pos);
+                        assert!(
+                            rect.x.is_finite() && rect.y.is_finite() && rect.height.is_finite()
+                        );
+                        let (start, end) = layout.visual_line_range(pos);
+                        assert!(
+                            start.byte_offset <= end.byte_offset
+                                && end.byte_offset <= content.len()
+                                && content.is_char_boundary(start.byte_offset)
+                                && content.is_char_boundary(end.byte_offset),
+                            "{content:?} w={width} pos={pos:?} range=({start:?}, {end:?})"
+                        );
+                        for to_end in [false, true] {
+                            let edge = layout.visual_line_edge(pos, to_end);
+                            assert!(
+                                edge.byte_offset <= content.len()
+                                    && content.is_char_boundary(edge.byte_offset),
+                                "{content:?} w={width} edge={edge:?}"
+                            );
+                        }
+                    }
+                }
+                // 4. hit_test & hit_position across left, middle, ellipsis, right edge, below
+                let (w_size, h_size) = layout.size();
+                for y in [-5., 1., h_size * 0.5, h_size - 1., h_size + 20.] {
+                    for x in [-10., 0., w_size * 0.5, w_size - 2., w_size, w_size + 50.] {
+                        if let Some(hit) = layout.hit_test(x, y) {
+                            assert!(
+                                hit.byte_index <= content.len()
+                                    && content.is_char_boundary(hit.byte_index),
+                                "{content:?} w={width} hit({x},{y})={hit:?}"
+                            );
+                            if has_synth {
+                                // Must never point past the last visible real character.
+                                let max_real = lines.last().map_or(0, |l| l.range.end);
+                                assert!(
+                                    hit.byte_index <= max_real,
+                                    "{content:?} w={width} hit({x},{y})={} > max_real={max_real}",
+                                    hit.byte_index
+                                );
+                            }
+                        }
+                    }
+                }
+                // 5. selection & inline_boxes
+                for rect in layout.selection(0..content.len()) {
+                    assert!(rect.x.is_finite() && rect.width >= 0.);
+                }
+                assert!(layout.inline_boxes().is_empty());
+            }
+        }
+        assert!(saw_oob_ellipsis, "test must exercise end > text.len()");
+        assert!(
+            saw_midchar_ellipsis,
+            "test must exercise end inside multi-byte UTF-8 char"
+        );
+        assert!(
+            saw_ellipsis_only,
+            "test must exercise ellipsis-only visual line"
+        );
+    }
+
+    #[test]
+    fn literal_ellipsis_in_source_text_stays_intact() {
+        use zgx::text_layout::{TextLayout, TextOptions, TextOverflow, TextPosition};
+        let mut fonts = bundled_test_fonts();
+        let content = "Wait… more";
+        let make_rich = |options| {
+            RichText::new(
+                content,
+                vec![TextRun {
+                    range: 0..content.len(),
+                    font: FontStyle {
+                        family: zgx::text_layout::FontFamily::from("DejaVu Sans"),
+                        ..Default::default()
+                    },
+                    font_size: 16.,
+                    ..Default::default()
+                }],
+            )
+            .unwrap()
+            .with_options(options)
+        };
+        // Non-truncated literal `'…'` even with TextOverflow::Ellipsis enabled.
+        let full = ShapedText::with_runs(
+            &mut fonts,
+            &make_rich(TextOptions {
+                overflow: TextOverflow::Ellipsis,
+                line_clamp: std::num::NonZeroU32::new(1),
+            }),
+            Some(500.),
+        );
+        assert!(!full.has_ellipsis);
+        let lines = full.line_carets(content).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].range, 0..content.len());
+        assert_eq!(full.hit_position(500., 4.).byte_offset, content.len());
+        let after_literal = "Wait…".len();
+        let caret_after = TextLayout::caret(&full, after_literal);
+        let caret_before = TextLayout::caret(&full, "Wait".len());
+        assert!(caret_after.x > caret_before.x);
+        assert_eq!(
+            full.visual_line_range(TextPosition::default())
+                .1
+                .byte_offset,
+            content.len()
+        );
+        // Truncated right after the literal `'…'` -> `"Wait……"` (literal + synthetic).
+        // Clicking past the synthetic `'…'` clamps to after the literal `'…'`, not before it.
+        let w_with_two = ShapedText::with_runs(
+            &mut fonts,
+            &RichText::new(
+                "Wait……",
+                vec![TextRun {
+                    range: 0.."Wait……".len(),
+                    font: FontStyle {
+                        family: zgx::text_layout::FontFamily::from("DejaVu Sans"),
+                        ..Default::default()
+                    },
+                    font_size: 16.,
+                    ..Default::default()
+                }],
+            )
+            .unwrap(),
+            None,
+        )
+        .size()
+        .0;
+        let truncated = ShapedText::with_runs(
+            &mut fonts,
+            &make_rich(TextOptions {
+                overflow: TextOverflow::Ellipsis,
+                line_clamp: std::num::NonZeroU32::new(1),
+            }),
+            Some(w_with_two + 1.),
+        );
+        assert!(truncated.has_ellipsis);
+        let lines = truncated.line_carets(content).unwrap();
+        assert_eq!(lines[0].range, 0..after_literal);
+        assert_eq!(truncated.hit_position(500., 4.).byte_offset, after_literal);
+    }
 }
 
 #[cfg(test)]
@@ -3080,31 +3801,73 @@ pub fn run_at(rich: &zgx::rich_text::RichText, index: usize) -> usize {
     runs.partition_point(|run| run.range.end <= index)
         .min(runs.len().saturating_sub(1))
 }
+/// A decoration line's thickness in device pixels at `scale`, as Blink
+/// resolves it (`TextDecorationThickness::Resolve`, at least a pixel:
+/// `TextDecorationInfo::ComputeThickness`): `None`, CSS's `auto`, a tenth of
+/// the font size; a length, rounded to whole pixels.
+fn line_thickness(thickness: Option<f32>, font_size: f32, scale: f32) -> f32 {
+    match thickness {
+        None => font_size * scale / 10.,
+        Some(points) => round_px(points * scale),
+    }
+    .max(1.)
+}
+/// How far below the baseline, in device pixels, an underline `thick`
+/// device pixels thick starts (Blink's `ComputeUnderlineOffsetAuto`):
+/// unset, a gap of a pixel, or half its thickness where that is more; a
+/// set offset rounded, with no gap.
+fn underline_below(offset: Option<f32>, thick: f32, scale: f32) -> f32 {
+    match offset {
+        None => (thick / 2.).ceil().max(1.),
+        Some(points) => round_px(points * scale),
+    }
+}
+/// A line's box in points from `top` and `thick`, both in device pixels at
+/// `scale`, on whole rows as Blink fills it (`SnapYAxis`): its top on the
+/// nearest pixel, its thickness rounded down, a pixel at least.
+fn line_rows(left: f32, width: f32, top: f32, thick: f32, scale: f32) -> Rect {
+    Rect::new(
+        left,
+        floor_px(top + 0.5) / scale,
+        width,
+        floor_px(thick).max(1.) / scale,
+    )
+}
 /// A plain text node's underline (`FontStyle::underline`): a line under
-/// each laid-out line's glyphs, drawn in the text's colour.
+/// each laid-out line's glyphs, drawn in the text's colour, where CSS's
+/// `text-decoration: underline` draws it at `scale`: as thick as `auto`
+/// and below each line's baseline as glyphs are drawn on it
+/// (`Baselines`).
 pub fn plain_underlines<'a>(
-    runs: impl Iterator<Item = cosmic_text::LayoutRun<'a>>,
+    mut runs: impl StrutRuns<'a>,
     font_size: f32,
     underline: zgx::text_layout::TextUnderline,
+    scale: f32,
 ) -> Vec<RichDecoration> {
-    let below = underline.offset().unwrap_or(font_size * 0.1);
-    runs.filter_map(|line| {
+    let thick = line_thickness(None, font_size, scale);
+    let below = underline_below(underline.offset(), thick, scale);
+    let mut baselines = Baselines::default();
+    let mut out = Vec::new();
+    while let Some(line) = runs.next() {
+        let baseline = baselines.of(&line, &runs, scale);
         let (left, right) = line
             .glyphs
             .iter()
             .fold((f32::INFINITY, f32::NEG_INFINITY), |(l, r), g| {
                 (l.min(g.x), r.max(g.x + g.w))
             });
-        (right > left).then(|| RichDecoration {
-            bounds: Rect::new(left, line.line_y + below, right - left, 1.),
-            color: zgx::scene::Color(255, 255, 255, 255),
-            background: false,
-            radius: 0.,
-            run: 0,
-            strike: false,
-        })
-    })
-    .collect()
+        if right > left {
+            out.push(RichDecoration {
+                bounds: line_rows(left, right - left, baseline + below, thick, scale),
+                color: zgx::scene::Color(255, 255, 255, 255),
+                background: false,
+                radius: 0.,
+                run: 0,
+                strike: false,
+            });
+        }
+    }
+    out
 }
 /// The background `output` has for the run before `index` that a wash of
 /// `run`'s (`bounds`, `color`, `radius`) joins: on its line, touching it,
@@ -3151,7 +3914,7 @@ fn box_span_above(
     glyph: &cosmic_text::LayoutGlyph,
 ) -> f32 {
     let size = glyph.font_size;
-    let height = run.font.line_height.resolve(run.font_size);
+    let height = line_pitch(fonts, &run.font, run.font_size);
     let (ascent, descent) =
         fonts
             .get_font(glyph.font_id, glyph.font_weight)
@@ -3169,18 +3932,31 @@ pub fn rich_decorations(
     buffer: &Buffer,
     rich: &zgx::rich_text::RichText,
     fonts: &mut FontSystem,
+    scale: f32,
 ) -> Vec<RichDecoration> {
-    rich_decorations_in(buffer.layout_runs(), &line_starts(buffer), rich, fonts)
+    rich_decorations_in(
+        buffer.layout_runs(),
+        &line_starts(buffer),
+        rich,
+        fonts,
+        scale,
+    )
 }
 /// `rich_decorations` over any laid-out runs, given where each line starts.
 pub fn rich_decorations_in<'a>(
-    runs: impl Iterator<Item = cosmic_text::LayoutRun<'a>>,
+    mut runs: impl StrutRuns<'a>,
     starts: &[usize],
     rich: &zgx::rich_text::RichText,
     fonts: &mut FontSystem,
+    scale: f32,
 ) -> Vec<RichDecoration> {
     let mut output = Vec::new();
-    for line in runs {
+    let mut baselines = Baselines::default();
+    while let Some(line) = runs.next() {
+        // Lines go under and through glyphs as they are drawn: from the
+        // line's baseline on its whole device pixel, worked out for a line
+        // that has one.
+        let mut drawn = None;
         let start = starts[line.line_i];
         for (index, run) in rich.runs().iter().enumerate() {
             if run.background.is_none() && run.underline.is_none() && run.strikethrough.is_none() {
@@ -3234,7 +4010,7 @@ pub fn rich_decorations_in<'a>(
                     let bounds = if let Some(above) = box_above {
                         // A box of its own (inline-flex): its line height
                         // and padding, about its baseline as CSS has them.
-                        let height = run.font.line_height.resolve(run.font_size);
+                        let height = line_pitch(fonts, &run.font, run.font_size);
                         let top = line.line_y - above;
                         Rect::new(left, top, right - left, height + 2. * run.padding[1])
                     } else if run.padding != [0.; 2] || run.radius > 0. {
@@ -3274,21 +4050,32 @@ pub fn rich_decorations_in<'a>(
                 } else {
                     (left, right)
                 };
-                for (decoration, y, strike) in [
-                    (
-                        run.underline,
-                        line.line_y
-                            + run
-                                .underline
-                                .and_then(|d| d.offset_px())
-                                .unwrap_or(run.font_size * 0.1),
-                        false,
-                    ),
-                    (run.strikethrough, line.line_y - run.font_size * 0.3, true),
-                ] {
+                for (decoration, strike) in [(run.underline, false), (run.strikethrough, true)] {
                     if let Some(style) = decoration {
+                        let baseline =
+                            *drawn.get_or_insert_with(|| baselines.of(&line, &runs, scale));
+                        let thick = line_thickness(Some(style.thickness()), run.font_size, scale);
+                        // An underline below the baseline (Blink's
+                        // `ComputeUnderlineOffsetAuto`); a line-through
+                        // centred two thirds down the font's ascent, in whole
+                        // pixels (`ComputeLineThroughLineData`).
+                        let top = if strike {
+                            let ascent = glyphs
+                                .clone()
+                                .next()
+                                .and_then(|g| {
+                                    let font = fonts.get_font(g.font_id, g.font_weight)?;
+                                    let m = font.metrics();
+                                    Some(m.ascent / f32::from(m.units_per_em.max(1)))
+                                })
+                                .unwrap_or(0.9);
+                            let ascent = round_px(ascent * run.font_size * scale);
+                            baseline - ascent / 3. - thick / 2.
+                        } else {
+                            baseline + underline_below(style.offset_px(), thick, scale)
+                        };
                         output.push(RichDecoration {
-                            bounds: Rect::new(left, y, right - left, style.thickness()),
+                            bounds: line_rows(left, right - left, top, thick, scale),
                             color: style.color.unwrap_or(run.color),
                             background: false,
                             radius: 0.,
@@ -3377,7 +4164,7 @@ mod wash_tests {
     fn washes(rich: &RichText) -> Vec<Rect> {
         let mut fonts = FontSystem::new();
         let buffer = rich_buffer(&mut fonts, rich, Some(600.), None);
-        rich_decorations(&buffer, rich, &mut fonts)
+        rich_decorations(&buffer, rich, &mut fonts, 1.)
             .into_iter()
             .filter(|d| d.background)
             .map(|d| d.bounds)
@@ -3409,7 +4196,7 @@ mod wash_tests {
             .unwrap();
             let mut fonts = FontSystem::new();
             let buffer = rich_buffer(&mut fonts, &rich, Some(600.), None);
-            rich_decorations(&buffer, &rich, &mut fonts)
+            rich_decorations(&buffer, &rich, &mut fonts, 1.)
                 .into_iter()
                 .filter(|d| !d.background && d.run == 1)
                 .map(|d| d.bounds.x)
@@ -3540,7 +4327,7 @@ mod wash_tests {
             let buffer = rich_buffer(fonts, &rich, None, None);
             let run = buffer.layout_runs().next().unwrap();
             let g = run.glyphs.iter().find(|g| g.start == 2).unwrap();
-            let ul = rich_decorations(&buffer, &rich, fonts)
+            let ul = rich_decorations(&buffer, &rich, fonts, 1.)
                 .into_iter()
                 .find(|d| !d.background && d.run == 1)
                 .unwrap();
@@ -3575,5 +4362,286 @@ mod wash_tests {
             ((cul_x - pul_x) - 21.).abs() < 0.75 && (cul_w - pul_w).abs() < 0.75,
             "underline skips 21pt lead and 7pt trail: plain=({pul_x},{pul_w}) both=({cul_x},{cul_w})"
         );
+    }
+}
+
+#[cfg(test)]
+mod line_pitch_tests {
+    use super::*;
+    use zgx::text_layout::{FontFamily, FontStyle, LineHeight};
+
+    const GEIST: &[u8] =
+        include_bytes!("../../zgx-desktop/examples/support/fonts/GeistVariable.ttf");
+
+    /// `normal` is the face's own pitch, as Chrome gives CSS's: these are
+    /// the heights Chrome lays a line of each out at.
+    #[test]
+    fn line_pitch_is_the_fonts_own() {
+        let mut fonts = FontSystem::new();
+        crate::text::FontData::new(GEIST)
+            .unwrap()
+            .install(&mut fonts);
+        let geist = FontStyle {
+            family: FontFamily::Named("Geist".into()),
+            ..Default::default()
+        };
+        // Geist's ascent, descent and gap (1.005, 0.295 and 0 em), each
+        // rounded: 13 is 13 + 4, not 13 × 1.4 rounded up (19).
+        for (size, pitch) in [
+            (12., 16.),
+            (13., 17.),
+            (14., 18.),
+            (16., 21.),
+            (20., 26.),
+            (28., 36.),
+        ] {
+            assert_eq!(
+                line_pitch(&mut fonts, &geist, size),
+                pitch,
+                "Geist at {size}"
+            );
+        }
+        // At 2x each metric rounds to a whole device pixel, as Chrome's do
+        // laying out at the device's scale: 12 px is 12.06 + 3.54 device
+        // pixels doubled, 24 + 7 = 31, half 15.5 points; 1x's 16 doubled
+        // would be 32. Chrome's own at 2x: 31, 34, 47 and 73.
+        let at_2x = FontStyle {
+            line_height: LineHeight::normal_at(2.),
+            ..geist.clone()
+        };
+        for (size, pitch) in [(12., 15.5), (13., 17.), (18., 23.5), (28., 36.5)] {
+            assert_eq!(
+                line_pitch(&mut fonts, &at_2x, size),
+                pitch,
+                "Geist at {size}, 2x"
+            );
+        }
+        // Not kept as 1x's, nor 1x's as it.
+        assert_eq!(line_pitch(&mut fonts, &geist, 12.), 16.);
+        let set = FontStyle {
+            line_height: LineHeight::px(30.),
+            ..geist
+        };
+        assert_eq!(
+            line_pitch(&mut fonts, &set, 13.),
+            30.,
+            "a set height stands"
+        );
+    }
+
+    /// Each line's baseline is drawn where Chrome lays it out, at 1x and
+    /// 2x (the parity harness's text scenes, Chrome's numbers): Geist's
+    /// ascent and descent (1.005 and 0.295 em) rounded in device pixels,
+    /// the half leading above floored. Centred unrounded, as before, 13 px
+    /// in a 20 px line was drawn at 15, Chrome's 14.
+    #[test]
+    fn a_baseline_is_drawn_where_chrome_lays_it_out() {
+        let mut fonts = FontSystem::new();
+        crate::text::FontData::new(GEIST)
+            .unwrap()
+            .install(&mut fonts);
+        let geist = |line: Option<f32>| FontStyle {
+            family: FontFamily::Named("Geist".into()),
+            line_height: line.map_or(LineHeight::default(), LineHeight::px),
+            ..Default::default()
+        };
+        // Size, line height (`None`: normal), scale, and the first
+        // baseline from the text's top in device pixels.
+        for (size, line, scale, baseline) in [
+            (13., Some(20.), 1., 14.),
+            (11., Some(16.), 1., 12.),
+            (15., Some(22.), 1., 16.),
+            (13., Some(20.), 2., 29.),
+            (32., Some(40.), 2., 62.),
+            (24., Some(30.), 2., 47.),
+            (20., Some(26.), 2., 40.),
+            (13., None, 1., 13.),
+            (18., None, 2., 36.),
+        ] {
+            let laid = ShapedText::with_font(&mut fonts, "Quartz", size, None, &geist(line));
+            assert_eq!(
+                laid.drawn_baselines(scale)[0],
+                baseline,
+                "{size} px in {line:?} at {scale}x"
+            );
+        }
+        // A second line one line height below the first.
+        let two = ShapedText::with_font(&mut fonts, "Quartz\nQuartz", 15., None, &geist(Some(22.)));
+        assert_eq!(two.drawn_baselines(1.), [16., 38.]);
+        // Texts of five styles in turn, more than `Baselines` keeps: each
+        // its own baseline whichever was placed before it.
+        let styles = [(13., 20.), (11., 16.), (15., 22.), (13., 17.), (20., 26.)];
+        let alone: Vec<f32> = styles
+            .iter()
+            .map(|&(size, line)| {
+                ShapedText::with_font(&mut fonts, "Quartz", size, None, &geist(Some(line)))
+                    .drawn_baselines(1.)[0]
+            })
+            .collect();
+        for round in 0..3 {
+            for (i, &(size, line)) in styles.iter().enumerate().skip(round % 2) {
+                let laid =
+                    ShapedText::with_font(&mut fonts, "Quartz", size, None, &geist(Some(line)));
+                assert_eq!(laid.drawn_baselines(1.)[0], alone[i], "{size} in {line}");
+            }
+        }
+    }
+
+    /// A kept pitch answers every copy of a style, its family named by
+    /// any allocation of the name, and is forgotten when a face is added.
+    #[test]
+    fn a_kept_pitch_is_the_familys_by_name() {
+        let mut fonts = FontSystem::new();
+        let named = |name: &str| FontStyle {
+            family: FontFamily::Named(name.into()),
+            ..Default::default()
+        };
+        let before = line_pitch(&mut fonts, &named("Geist"), 13.);
+        crate::text::FontData::new(GEIST)
+            .unwrap()
+            .install(&mut fonts);
+        assert_eq!(line_pitch(&mut fonts, &named("Geist"), 13.), 17.);
+        assert_ne!(before, 17., "Geist itself only once installed");
+        let style = named("Geist");
+        for copy in [style.clone(), named("Geist"), style] {
+            assert_eq!(line_pitch(&mut fonts, &copy, 13.), 17.);
+            assert_eq!(line_pitch(&mut fonts, &copy, 20.), 26.);
+        }
+    }
+
+    /// SF's run widths are Chrome's at every size: its tracking table
+    /// (`trak`) applies at the text's size, as HarfBuzz applies it where
+    /// Chrome shapes (0 at 12 px, -12/2048 em a glyph at 13, -46 at 20, +6
+    /// at 24). Untracked, only 12 px was Chrome's: 16 px was 6.25 px wider
+    /// over these 20 glyphs, 24 px 1.39 narrower. (Chrome's widths, the
+    /// parity harness's `line_height_system`, glyph 20's left edge less
+    /// glyph 0's.)
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sf_advances_are_chromes_at_every_size() {
+        let mut fonts = crate::font_cache::system_fonts();
+        for (size, chrome) in [
+            (12., 121.25),
+            (13., 129.828_13),
+            (14., 138.453_13),
+            (16., 155.421_88),
+            (20., 187.1875),
+            (24., 219.265_63),
+        ] {
+            let run = ShapedText::new(&mut fonts, "System font at norma", size, None);
+            let width = run.size().0;
+            assert!(
+                (width - chrome).abs() < 0.05,
+                "SF at {size}: {width}, Chrome {chrome}"
+            );
+        }
+    }
+
+    /// The system's interface face (SF) and Chrome's adjusted Helvetica, at
+    /// Chrome's heights for `system-ui` and `Helvetica`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn line_pitch_on_macos_is_chromes() {
+        let mut fonts = crate::font_cache::system_fonts();
+        let system = FontStyle::default();
+        for (size, pitch) in [
+            (12., 15.),
+            (13., 16.),
+            (14., 17.),
+            (16., 18.),
+            (20., 23.),
+            (28., 33.),
+        ] {
+            assert_eq!(line_pitch(&mut fonts, &system, size), pitch, "SF at {size}");
+        }
+        // At 2x, Chrome's `system-ui` heights: 28, 30, 33, 38, 47 and 56
+        // device pixels, each metric rounded there.
+        let at_2x = FontStyle {
+            line_height: LineHeight::normal_at(2.),
+            ..FontStyle::default()
+        };
+        for (size, pitch) in [
+            (12., 14.),
+            (13., 15.),
+            (14., 16.5),
+            (16., 19.),
+            (20., 23.5),
+            (24., 28.),
+        ] {
+            assert_eq!(
+                line_pitch(&mut fonts, &at_2x, size),
+                pitch,
+                "SF at {size}, 2x"
+            );
+        }
+        let helvetica = FontStyle {
+            family: FontFamily::Named("Helvetica".into()),
+            ..Default::default()
+        };
+        for (size, pitch) in [(13., 15.), (16., 18.), (32., 37.)] {
+            assert_eq!(
+                line_pitch(&mut fonts, &helvetica, size),
+                pitch,
+                "Helvetica at {size}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod hinted_outline_tests {
+    use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache};
+
+    /// A glyph drawn at each subpixel place from the outline it was scaled
+    /// and hinted to once (`SwashCache`'s hinted outlines) is what scaling,
+    /// hinting and drawing it at that place by itself gives, pixel for pixel:
+    /// in a hinted face (DejaVu Sans) and one without hints (Geist).
+    #[test]
+    fn each_place_is_drawn_from_one_hinted_outline_as_by_itself() {
+        let mut db = cosmic_text::fontdb::Database::new();
+        db.load_font_data(include_bytes!("../../zgx-desktop/assets/DejaVuSans.ttf").to_vec());
+        db.load_font_data(
+            include_bytes!("../../zgx-gpu/tests/fonts/Geist-500-subset.ttf").to_vec(),
+        );
+        let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        let (mut kept, mut each) = (SwashCache::new(), SwashCache::new());
+        each.keep_hinted(false);
+        let mut drawn = 0;
+        for family in ["DejaVu Sans", "Geist"] {
+            for size in [11., 13., 14.5, 17., 24.] {
+                let mut buffer = Buffer::new_empty(Metrics::new(size, size * 1.4));
+                let attrs = Attrs::new().family(Family::Name(family));
+                buffer.set_text("Rag Hamburgefonts, 0.5%!", &attrs, Shaping::Advanced, None);
+                buffer.shape_until_scroll(&mut fonts, false);
+                for run in buffer.layout_runs() {
+                    for glyph in run.glyphs {
+                        for x in [0., 0.25, 0.5, 0.75, 0.1] {
+                            for scale in [1., 2.] {
+                                let key = glyph.physical((x, 0.), scale).cache_key;
+                                let a = kept.get_image_uncached(&mut fonts, key);
+                                let b = each.get_image_uncached(&mut fonts, key);
+                                let same = match (&a, &b) {
+                                    (Some(a), Some(b)) => {
+                                        drawn += 1;
+                                        a.data == b.data
+                                            && a.placement.left == b.placement.left
+                                            && a.placement.top == b.placement.top
+                                            && a.placement.width == b.placement.width
+                                            && a.placement.height == b.placement.height
+                                            && a.content == b.content
+                                    }
+                                    (None, None) => true,
+                                    _ => false,
+                                };
+                                assert!(same, "{family} at {size}, {x} and {scale}x: {key:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(drawn > 1000, "{drawn} glyphs drawn");
+        assert!(kept.hinted().0 > 0, "outlines kept");
+        assert_eq!(each.hinted(), (0, 0), "none kept when off");
     }
 }

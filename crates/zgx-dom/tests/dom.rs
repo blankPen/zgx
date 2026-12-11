@@ -1,7 +1,6 @@
 //! zgx views mounted as DOM, in a headless browser
 //! (`wasm-pack test --headless --chrome`, or `cargo test --target
 //! wasm32-unknown-unknown` with wasm-bindgen-test-runner).
-#![cfg(target_arch = "wasm32")]
 
 use wasm_bindgen::JsCast;
 use wasm_bindgen_test::*;
@@ -15,13 +14,8 @@ use zgx::{
     style::{Styled, Styles},
 };
 
-wasm_bindgen_test_configure!(run_in_browser);
-
 fn host() -> web_sys::Element {
-    let document = web_sys::window().unwrap().document().unwrap();
-    let host = document.create_element("div").unwrap();
-    document.body().unwrap().append_child(&host).unwrap();
-    host
+    super::new_host(false)
 }
 
 /// The mounted view's own element (inside the root that carries the
@@ -1083,4 +1077,45 @@ fn rows_alternating_between_two_shapes_stamp_each_right() {
     b.unmount();
     stamped.remove();
     full.remove();
+}
+
+#[wasm_bindgen_test]
+fn a_views_id_and_classes_are_the_elements_own() {
+    // As the app wrote them, beside zgx's own classes: what a page's CSS
+    // and `querySelector` find.
+    let runtime = Runtime::new();
+    let host = host();
+    let mounted = zgx_dom::mount(
+        &runtime,
+        &host,
+        column()
+            .id("sidebar")
+            .class("card  wide")
+            .child(text("Inside").class("note")),
+    );
+    let sidebar = first(&host);
+    assert_eq!(sidebar.id(), "sidebar");
+    assert_eq!(
+        sidebar.get_attribute("data-id"),
+        None,
+        "the id is written once, as the DOM's own"
+    );
+    let class = sidebar.get_attribute("class").unwrap_or_default();
+    let classes: Vec<&str> = class.split_whitespace().collect();
+    assert!(
+        classes.contains(&"card") && classes.contains(&"wide"),
+        "{class}"
+    );
+    // zgx's own (its look's rule) beside them.
+    assert!(
+        classes.iter().any(|c| !["card", "wide"].contains(c)),
+        "zgx's own class kept: {class}"
+    );
+    let note = host.query_selector("#sidebar .note").unwrap();
+    assert_eq!(
+        note.and_then(|n| n.text_content()).as_deref(),
+        Some("Inside")
+    );
+    mounted.unmount();
+    host.remove();
 }

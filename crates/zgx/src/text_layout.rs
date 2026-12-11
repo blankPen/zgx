@@ -46,9 +46,48 @@ impl LineHeight {
         }
     }
 
+    /// Normal, its font's ascent, descent and line gap each rounded at
+    /// `scale` device pixels a point, as Chrome rounds them at a device
+    /// scale: a 12 px line of Geist is 15.5 points at 2x (31 device
+    /// pixels), not 16. What a scene with a pixel scale gives text of
+    /// normal line height (`Scene::set_pixel_scale`); `NORMAL` at 1, or
+    /// at a scale that isn't a positive finite number.
+    #[doc(hidden)]
+    pub fn normal_at(scale: f32) -> Self {
+        // A negative number's bits, which `px` never keeps.
+        if scale.is_finite() && scale > 0. && scale != 1. {
+            Self((-scale).to_bits())
+        } else {
+            Self::NORMAL
+        }
+    }
+
+    /// Whether lines are the font's normal pitch: `NORMAL`, or normal at a
+    /// device scale (`normal_at`).
+    #[doc(hidden)]
+    pub fn is_normal(self) -> bool {
+        self.0 as i32 <= 0
+    }
+
+    /// The device scale a normal line's metrics round at (`normal_at`), if
+    /// one other than 1.
+    #[doc(hidden)]
+    pub fn normal_scale(self) -> Option<f32> {
+        (self.0 as i32 <= 0 && self != Self::NORMAL).then(|| -f32::from_bits(self.0))
+    }
+
+    /// A normal line's scale (`normal_at`) as the top 21 bits of its own,
+    /// the bottom 11 clear: 0 for `NORMAL`. A cache key's part (every
+    /// scale a host sets, 1.25 or 1.75 too, is exact in them).
+    #[doc(hidden)]
+    #[inline]
+    pub fn scale_bits(self) -> u32 {
+        self.0 & !0x7ff
+    }
+
     /// The line height in logical pixels, or `None` for normal.
     pub fn pixels(self) -> Option<f32> {
-        (self != Self::NORMAL).then(|| f32::from_bits(self.0))
+        (self.0 as i32 > 0).then(|| f32::from_bits(self.0))
     }
 
     /// The line pitch for text `font_size` large.
@@ -496,7 +535,9 @@ pub struct FontStyle {
     pub underline: Option<TextUnderline>,
 }
 /// An underline under text, `offset` logical pixels below the baseline
-/// (CSS `text-underline-offset`; unset, a tenth of the font size).
+/// (CSS `text-underline-offset`; unset, as CSS's `auto`: a device pixel, or
+/// half the line's thickness where that is more). It is as thick as CSS's
+/// `auto`, a tenth of the font size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TextUnderline(Option<u32>);
 impl TextUnderline {
@@ -1170,7 +1211,7 @@ impl FallbackTextLayout {
         font: &FontStyle,
     ) -> Self {
         let spacing = font.letter_spacing.pixels();
-        let normal = font.line_height == LineHeight::NORMAL;
+        let normal = font.line_height.is_normal();
         // Each paragraph's newline, line height, and graphemes with their
         // spaced advances, unwrapped.
         type Paragraph = (Range<usize>, f32, Vec<(Range<usize>, f32)>);

@@ -192,6 +192,32 @@ pub(crate) struct Variants {
     /// them.
     pub reactive: Option<InteractionStyles>,
 }
+/// A view's own interaction styles, the four its builder calls set. A
+/// widget's defaults are added as it mounts, and styles that change
+/// (`View::reactive_interaction`) are rare and kept in its `Rare`: a view
+/// moves whole through every builder call and level of mounting, and all
+/// of `Variants` inline took it past 512 bytes, a copy's step.
+#[derive(Default)]
+pub(crate) struct ViewVariants {
+    pub(crate) hover: Option<Box<Styles>>,
+    pub(crate) active: Option<Box<Styles>>,
+    pub(crate) focus: Option<Box<Styles>>,
+    pub(crate) disabled: Option<Box<Styles>>,
+}
+impl ViewVariants {
+    /// Its variants, taken out of it, with the changing styles `rare`
+    /// holds; a widget's defaults are added as it mounts.
+    pub(crate) fn take(&mut self, rare: Option<&mut crate::compose::Rare>) -> Variants {
+        Variants {
+            hover: self.hover.take(),
+            active: self.active.take(),
+            focus: self.focus.take(),
+            disabled: self.disabled.take(),
+            defaults: [None; 3],
+            reactive: rare.and_then(|r| r.reactive_interaction.take()),
+        }
+    }
+}
 /// What a box laid out as its child with nothing to style passes on: the
 /// typography around it (`mount_style_with_intrinsic`), its own work kept
 /// off the path every other node's mount takes.
@@ -755,7 +781,7 @@ pub(crate) type DynamicStyle = Box<dyn FnMut(&mut Option<Styles>)>;
 pub(crate) fn mount_style_with_intrinsic(
     ui: &mut Ui,
     node: NodeId,
-    base: Styles,
+    mut base: Styles,
     inherited: Signal<Typography>,
     mut dynamic: Option<DynamicStyle>,
     variants: Variants,
@@ -798,7 +824,6 @@ pub(crate) fn mount_style_with_intrinsic(
             ),
         );
     }
-    let mut base = base;
     let mut reactive = variants.reactive;
     // A node setting no typography (nor through a variant or a dynamic
     // style) shows its parent's: it passes that signal on, not a copy.
@@ -1902,6 +1927,10 @@ fn apply_resolved(
         node,
         resolved.overflow().isolated.unwrap_or(originals.isolated),
     );
+    // Whether the box made below has radii of its own per corner, known
+    // from its decoration, so the scene doesn't ask its kind again
+    // (`Scene::set_kind_known`). A kind kept as it was changes nothing.
+    let mut corners = false;
     let kind = match &originals.kind {
         NodeKind::Container(layout) | NodeKind::Panel { layout, .. } => {
             let mut quad = match &originals.kind {
@@ -1959,8 +1988,13 @@ fn apply_resolved(
                 if let Some(value) = resolved.corners {
                     detail.corners = value;
                 }
+                // A rounded box given a width per side has corners of its
+                // own (where two differ, its inner corners are ellipses):
+                // asked only of a style that gives them.
+                let mut sides = false;
                 if let Some(value) = resolved.border_edges {
                     detail.border_widths = value;
+                    sides = value.is_some() && quad.radius > 0.;
                 }
                 if let Some(value) = resolved.rare().border_style {
                     detail.border_style = value;
@@ -1974,6 +2008,7 @@ fn apply_resolved(
                 if let Some(value) = resolved.rare().clip_feather {
                     detail.clip_feather = value;
                 }
+                corners = detail.corners.is_some() | sides;
                 quad.decoration = (detail != crate::decoration::Decoration::default())
                     .then(|| std::sync::Arc::new(detail));
             }
@@ -2010,7 +2045,7 @@ fn apply_resolved(
         std::hint::cold_path();
         scene.set_text_kind(node, current.font.clone(), kind);
     } else {
-        scene.set_kind(node, kind);
+        scene.set_kind_known(node, kind, corners);
     }
     // Read again past a barrier, not kept from the test above: the
     // compiler would merge the two reads, and a value live across all of a
@@ -2070,6 +2105,7 @@ fn apply_rare(
         }
         scene.set_text_shadows(node, cold.and_then(|cold| cold.text_shadows.clone()));
         scene.set_drop_shadow(node, cold.and_then(|cold| cold.drop_shadow()));
+        scene.set_clip_path(node, cold.and_then(|cold| cold.clip_path()));
         scene.set_image_slice(
             node,
             cold.and_then(|cold| cold.image_slice.as_deref().copied()),
