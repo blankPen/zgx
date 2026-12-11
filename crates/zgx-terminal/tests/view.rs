@@ -406,12 +406,12 @@ fn lines_shown(app: &Harness) -> Vec<(u32, f32)> {
         .collect()
 }
 
-/// A row is the cell's own pitch, 1.4 times the size (13) whole, as it
-/// was: measured in a real font (the gate benches' bundled one, through
-/// zgx-gpu's text), whose CSS `normal` line height, which text takes, is
-/// another.
+/// A row is the cell's own pitch, 1.4 times the size (13) whole: measured
+/// in a real font (the gate benches' bundled one, through zgx-gpu's text),
+/// whose CSS `normal` line height, which text takes, is the same size
+/// again.
 #[test]
-fn a_row_is_the_cells_own_pitch_not_the_fonts_normal() {
+fn a_row_is_the_cells_own_pitch() {
     use zgx::theme::{ThemeOverride, tok};
     let mut app = Harness::new();
     let text = zgx_gpu::TextServices::new();
@@ -427,9 +427,9 @@ fn a_row_is_the_cells_own_pitch_not_the_fonts_normal() {
         },
         13.,
     );
-    assert_ne!(
+    assert_eq!(
         normal, 19.,
-        "the font's normal is the cell's pitch: no test"
+        "the font's normal is the cell's pitch: both are 1.4 times the size"
     );
     let term = Terminal::new(&app.ui.runtime, TerminalOptions::default());
     let replay = zgx_terminal::replay_terminal_with_scrollback(&term, app.ui.runtime.clone(), 100);
