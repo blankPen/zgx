@@ -14891,7 +14891,11 @@ impl Scene {
         let node = self.tree_node(id);
         // Not `laid_out` here: joined to this test it's a mask on every
         // measure's path. `measure_special` asks.
-        if node.special.any()
+        // A replaced box (an icon, as compose mounts one) is measured
+        // specially whether it holds cold maps or not: its drawing is
+        // given the room inside it, which the generic path does not do
+        // (the drawing is then measured on its own, at its own size).
+        if (node.special.any() || node.boxed & REPLACED != 0)
             && let Some(size) = self.measure_special(id, constraints)
         {
             return size;
