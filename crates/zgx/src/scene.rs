@@ -2158,6 +2158,14 @@ const HIT_DIRECTION: u8 = 2;
 const HIT_CHECKED: u8 = 32;
 const NON_RTL: u8 = 64;
 const INK_VALID: u8 = 128;
+/// What hit testing proved of a subtree (the four directions it was found
+/// not to reach past, `hit_projection`) and that it worked it out at all:
+/// what a change to the subtree makes untrue (`invalidate`).
+const HIT_PROVED: u8 = HIT_DIRECTION << 3
+    | HIT_DIRECTION << 2
+    | HIT_DIRECTION << 1
+    | HIT_DIRECTION
+    | HIT_CHECKED;
 // Pin the original font/children region despite UnsafeCell suppressing
 // the Vec's niche. No extra fields or allocation.
 #[repr(C)]
@@ -4741,7 +4749,6 @@ impl Scene {
         debug_assert!(slot.generation == id.generation, "stale scene node");
         slot.node.as_ref().unwrap_or_else(|| stale())
     }
-    /// `tree_node`, to change.
     #[inline(always)]
     fn tree_node_mut(&mut self, id: NodeId) -> &mut Node {
         let slot = &mut self.slots[id.index as usize];
@@ -7115,6 +7122,13 @@ impl Scene {
     }
     #[inline(never)]
     fn hit_proved<const D: usize>(&self, node: &Node) -> bool {
+        // A box laid out to nothing holds nothing, and its children need not
+        // stay in it (an absolute child of a `display: contents` layer is
+        // placed past it): a proof over such a box says nothing of what the
+        // pointer can reach under it.
+        if node.bounds.width <= 0. || node.bounds.height <= 0. {
+            return false;
+        }
         if node.bounds_valid.get() & HIT_CHECKED == 0 {
             let b = node.bounds;
             let start = if D < 2 { b.x } else { b.y };
@@ -11826,10 +11840,16 @@ impl Scene {
                 current = node.parent;
             }
         }
+        // A change to the subtree makes untrue what hit testing proved of
+        // it, above it too: a box laid out to nothing is skipped whole on
+        // the strength of such a proof, so one kept after content moved
+        // into (or out of) the box takes the content out of the pointer's
+        // reach for good. The boxes' own caching is done at the first
+        // ancestor none is left of.
         let mut current = Some(id);
         while let Some(ancestor) = current {
             let node = self.node(ancestor);
-            if node.bounds_valid.replace(0) & BOUNDS_VALID == 0 {
+            if node.bounds_valid.replace(0) & (BOUNDS_VALID | HIT_PROVED) == 0 {
                 break;
             }
             current = node.parent;
@@ -11866,10 +11886,16 @@ impl Scene {
                 current = node.parent;
             }
         }
+        // A change to the subtree makes untrue what hit testing proved of
+        // it, above it too: a box laid out to nothing is skipped whole on
+        // the strength of such a proof, so one kept after content moved
+        // into (or out of) the box takes the content out of the pointer's
+        // reach for good. The boxes' own caching is done at the first
+        // ancestor none is left of.
         let mut current = Some(id);
         while let Some(ancestor) = current {
             let node = self.tree_node(ancestor);
-            if node.bounds_valid.replace(0) & BOUNDS_VALID == 0 {
+            if node.bounds_valid.replace(0) & (BOUNDS_VALID | HIT_PROVED) == 0 {
                 break;
             }
             current = node.parent;
@@ -12185,7 +12211,7 @@ impl Scene {
         } else if ink & BOUNDS_VALID != 0 {
             while let Some(id) = parent {
                 let node = self.tree_node(id);
-                if node.bounds_valid.replace(0) & BOUNDS_VALID == 0 {
+                if node.bounds_valid.replace(0) & (BOUNDS_VALID | HIT_PROVED) == 0 {
                     break;
                 }
                 parent = node.parent;
